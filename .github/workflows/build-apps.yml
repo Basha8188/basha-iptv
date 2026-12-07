@@ -1,4 +1,4 @@
-name: Build Basha IPTV (Android APK & Windows EXE)
+name: Build Basha IPTV (Android & Android TV APK)
 
 on:
   push:
@@ -45,34 +45,4 @@ jobs:
         with:
           name: Basha-IPTV-Android-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-
-  build-windows-exe:
-    name: Build Windows Desktop Installer
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Install dependencies
-        run: npm install
-
-      - name: Build web assets
-        run: npm run build
-
-      - name: Build Windows Installer (.exe)
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: false
-        run: npx electron-builder --win
-
-      - name: Upload Basha IPTV Windows Installer
-        uses: actions/upload-artifact@v4
-        with:
-          name: Basha-IPTV-Windows-EXE
-          path: release/*.exe
           if-no-files-found: error

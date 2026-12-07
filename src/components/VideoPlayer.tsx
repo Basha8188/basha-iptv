@@ -693,7 +693,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               <RotateCcw className="w-4 h-4" />
               إعادة المحاولة
             </button>
-            <a href={channel.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-sm font-semibold transition ms-2">فتح في مشغل خارجي (VLC)</a>
+            <a href={isCapacitorNative() ? `intent://${channel.url.replace(/^https?:\/\//i, '')}#Intent;scheme=${channel.url.startsWith('https') ? 'https' : 'http'};type=video/*;end` : channel.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-sm font-semibold transition ms-2">فتح في مشغل خارجي (VLC)</a>
           </div>
         </div>
       )}
