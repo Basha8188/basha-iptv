@@ -11,8 +11,8 @@ import {
   Search,
   Cast,
   Plus,
-  Sparkles,
   QrCode,
+  UserCheck,
 } from 'lucide-react';
 import { useAppStore, type NavTab } from './store/useAppStore';
 import { db } from './db/database';
@@ -38,6 +38,8 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
   { id: 'playlists', label: 'الاشتراكات', icon: <FolderKanban className="w-5 h-5" /> },
   { id: 'settings', label: 'الإعدادات', icon: <Settings className="w-5 h-5" /> },
 ];
+
+const MOBILE_NAV_TABS: NavTab[] = ['live', 'movies', 'series', 'playlists', 'settings'];
 
 export default function App() {
   const init = useAppStore((s) => s.init);
@@ -67,7 +69,6 @@ export default function App() {
     void init();
   }, [init]);
 
-  // Listen for Companion Cast & QR Playlist Transfer payloads sent from Mobile -> Desktop/TV
   useEffect(() => {
     const unsubCast = window.bashaDesktop?.onCastReceived?.((payload) => {
       playCastPayload(payload);
@@ -81,7 +82,6 @@ export default function App() {
     };
   }, [playCastPayload, handleTransferredPlaylist]);
 
-  // Load quick-zapper list for active playlist
   useEffect(() => {
     if (!activePlaylistId) return;
     db.channels
@@ -102,21 +102,23 @@ export default function App() {
     >
       {/* Desktop / Android TV Sidebar */}
       <aside className="hidden md:flex w-64 shrink-0 flex-col bg-[#0b0d15] border-e border-white/10 p-3.5 gap-4">
-        {/* Brand */}
+        {/* Luxury Brand Logo */}
         <div className="flex items-center gap-3 px-2 py-1">
-          <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-violet-600 to-fuchsia-600 flex items-center justify-center shadow-lg shadow-violet-600/35">
-            <Sparkles className="w-5 h-5 text-white" />
-          </div>
+          <img
+            src="./logo.png"
+            alt="Basha IPTV"
+            className="w-11 h-11 rounded-2xl object-cover shadow-lg shadow-violet-600/35 border border-white/10"
+          />
           <div>
             <div className="text-base font-black tracking-tight text-white">Basha IPTV</div>
-            <div className="text-[10px] font-semibold text-violet-300">PRO STREAMING SUITE</div>
+            <div className="text-[10px] font-semibold text-amber-300">PRO 4K STREAMING</div>
           </div>
         </div>
 
-        {/* Active Playlist Selector */}
+        {/* Active User / Playlist Selector */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between px-1">
-            <span className="text-[10px] font-bold text-slate-400 uppercase">القائمة النشطة</span>
+            <span className="text-[10px] font-bold text-slate-400 uppercase">الحساب / القائمة النشطة</span>
             <button
               onClick={() => setAddPlaylistModalOpen(true)}
               className="text-[11px] text-violet-400 hover:text-violet-300 font-bold flex items-center gap-0.5"
@@ -172,28 +174,30 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
         {/* Top Bar */}
-        <header className="h-14 shrink-0 border-b border-white/10 bg-[#0b0d15]/80 backdrop-blur-md px-3 sm:px-5 flex items-center justify-between gap-3">
+        <header className="h-14 shrink-0 border-b border-white/10 bg-[#0b0d15]/80 backdrop-blur-md px-3 sm:px-5 flex items-center justify-between gap-2.5">
           {/* Mobile Brand */}
           <div className="flex md:hidden items-center gap-2 shrink-0">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-violet-600 to-fuchsia-600 flex items-center justify-center">
-              <Sparkles className="w-4 h-4 text-white" />
-            </div>
-            <span className="font-black text-sm text-white">Basha IPTV</span>
+            <img
+              src="./logo.png"
+              alt="Basha IPTV"
+              className="w-8 h-8 rounded-xl object-cover border border-white/10"
+            />
+            <span className="font-black text-sm text-white">Basha</span>
           </div>
 
           {/* Global Arabic-Normalized Search */}
           <div className="flex-1 max-w-md relative">
-            <Search className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 right-3.5 pointer-events-none" />
+            <Search className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 right-3 pointer-events-none" />
             <input
               type="text"
               value={globalSearch}
               onChange={(e) => setGlobalSearch(e.target.value)}
               placeholder="ابحث عن قناة، فيلم، أو مسلسل..."
-              className="w-full pr-10 pl-3.5 py-2 rounded-xl bg-white/5 border border-white/10 text-xs sm:text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-500 transition"
+              className="w-full pr-9 pl-3 py-1.5 sm:py-2 rounded-xl bg-white/5 border border-white/10 text-xs sm:text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-500 transition"
             />
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               onClick={() => setQrModalOpen(true)}
               title="نقل اشتراك بـ QR Code"
@@ -223,6 +227,29 @@ export default function App() {
           </div>
         </header>
 
+        {/* Mobile Quick User / Subscription Switcher Bar */}
+        <div className="md:hidden shrink-0 bg-[#0b0d15] border-b border-white/10 px-3 py-2 flex items-center gap-2">
+          <UserCheck className="w-4 h-4 text-violet-400 shrink-0" />
+          <select
+            value={activePlaylistId || ''}
+            onChange={(e) => setActivePlaylist(e.target.value)}
+            aria-label="اختيار الاشتراك النشط"
+            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-white/5 border border-white/15 text-xs font-bold text-white focus:outline-none focus:border-violet-500"
+          >
+            {playlists.map((p) => (
+              <option key={p.id} value={p.id} className="bg-[#0b0d15]">
+                {p.name} ({p.channelCount + p.movieCount + p.seriesCount})
+              </option>
+            ))}
+          </select>
+          <button
+            onClick={() => setActiveTab('playlists')}
+            className="shrink-0 px-2.5 py-1.5 rounded-xl bg-violet-600/25 border border-violet-500/40 text-[11px] font-bold text-violet-200"
+          >
+            الحسابات
+          </button>
+        </div>
+
         {/* Active View */}
         <main className="flex-1 min-h-0 overflow-hidden">
           {activeTab === 'live' && <LiveTvView />}
@@ -235,25 +262,24 @@ export default function App() {
           {activeTab === 'settings' && <SettingsView />}
         </main>
 
-        {/* Mobile Bottom Navigation Bar */}
+        {/* Mobile Bottom Navigation Bar (includes Playlists / Accounts!) */}
         <nav className="md:hidden h-16 shrink-0 bg-[#0b0d15] border-t border-white/10 grid grid-cols-5 px-1">
-          {NAV_ITEMS.slice(0, 4)
-            .concat(NAV_ITEMS[7])
-            .map((item) => {
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => setActiveTab(item.id)}
-                  className={`flex flex-col items-center justify-center gap-1 text-[10px] font-bold ${
-                    active ? 'text-violet-400' : 'text-slate-400'
-                  }`}
-                >
-                  {item.icon}
-                  <span className="truncate">{item.label}</span>
-                </button>
-              );
-            })}
+          {MOBILE_NAV_TABS.map((tabId) => {
+            const item = NAV_ITEMS.find((n) => n.id === tabId)!;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setActiveTab(item.id)}
+                className={`flex flex-col items-center justify-center gap-1 text-[10px] font-bold ${
+                  active ? 'text-violet-400' : 'text-slate-400'
+                }`}
+              >
+                {item.icon}
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
         </nav>
       </div>
 
@@ -278,7 +304,7 @@ export default function App() {
 
       {/* Toast Notification */}
       {toastMessage && (
-        <div className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-2xl bg-violet-600 text-white text-xs sm:text-sm font-bold shadow-2xl shadow-violet-600/40 animate-bounce">
+        <div className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-2xl bg-violet-600 text-white text-xs sm:text-sm font-bold shadow-2xl shadow-violet-600/40">
           {toastMessage}
         </div>
       )}

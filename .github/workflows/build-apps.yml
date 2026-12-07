@@ -66,6 +66,8 @@ jobs:
         run: npm run build
 
       - name: Build Windows Installer (.exe)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
         run: npx electron-builder --win
 
       - name: Upload Basha IPTV Windows Installer

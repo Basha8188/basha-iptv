@@ -1,7 +1,8 @@
-const { app, BrowserWindow, ipcMain, session } = require('electron');
+const { app, BrowserWindow, ipcMain, session, shell } = require('electron');
 const path = require('node:path');
 const http = require('node:http');
 const os = require('node:os');
+const { discoverDlnaDevices, castUrlToDlna } = require('./dlna.cjs');
 
 let mainWindow = null;
 let castServer = null;
@@ -45,6 +46,56 @@ function startCompanionCastServer() {
       return;
     }
 
+    if (req.url && req.url.startsWith('/chromecast')) {
+      const u = new URL(req.url, 'http://localhost');
+      const streamUrl = u.searchParams.get('url') || '';
+      const title = u.searchParams.get('title') || 'Basha IPTV';
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Basha IPTV — Chromecast</title>
+<script src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
+<style>body{margin:0;background:#07080d;color:#fff;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}
+.box{max-width:460px;width:100%;background:#111422;border:1px solid rgba(255,255,255,.12);border-radius:24px;padding:24px;text-align:center}
+h2{margin:0 0 8px;color:#c4b5fd}p{font-size:13px;color:#94a3b8}
+button{margin-top:16px;padding:13px 24px;border:0;border-radius:14px;background:linear-gradient(90deg,#7c3aed,#c026d3);color:#fff;font-weight:700;font-size:15px;cursor:pointer;width:100%}
+#st{margin-top:12px;font-size:13px;color:#6ee7b7}</style></head><body><div class="box">
+<h2>Basha IPTV — إرسال عبر Chromecast</h2>
+<p>${title.replace(/</g, '&lt;')}</p>
+<button onclick="startCast()">اختر جهاز Chromecast / Android TV</button>
+<div id="st">افتح هذه الصفحة في متصفح Google Chrome ثم اضغط الزر أعلاه.</div>
+</div><script>
+const STREAM_URL = ${JSON.stringify(streamUrl)};
+const TITLE = ${JSON.stringify(title)};
+window['__onGCastApiAvailable'] = function(isAvailable) {
+  if (isAvailable) {
+    cast.framework.CastContext.getInstance().setOptions({
+      receiverApplicationId: chrome.cast.media.DEFAULT_MEDIA_RECEIVER_APP_ID,
+      autoJoinPolicy: chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED
+    });
+    document.getElementById('st').textContent = 'Chromecast جاهز! اضغط الزر لاختيار الشاشة.';
+  }
+};
+async function startCast() {
+  try {
+    const ctx = cast.framework.CastContext.getInstance();
+    await ctx.requestSession();
+    const session = ctx.getCurrentSession();
+    const ct = STREAM_URL.includes('.m3u8') ? 'application/x-mpegurl' : 'video/mp4';
+    const mediaInfo = new chrome.cast.media.MediaInfo(STREAM_URL, ct);
+    const meta = new chrome.cast.media.GenericMediaMetadata();
+    meta.title = TITLE;
+    mediaInfo.metadata = meta;
+    await session.loadMedia(new chrome.cast.media.LoadRequest(mediaInfo));
+    document.getElementById('st').textContent = 'تم الإرسال للشاشة بنجاح!';
+  } catch (e) {
+    document.getElementById('st').textContent = 'تأكد أنك فاتح في Chrome وأن الشاشة على نفس الواي فاي: ' + (e.message || e);
+  }
+}
+</script></body></html>`);
+      return;
+    }
+
     if (req.url === '/pair' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(`<!doctype html>
@@ -80,9 +131,7 @@ msg.textContent=r.ok?'تم الإرسال بنجاح! جاري التفعيل ع
 
     if (req.url === '/transfer-playlist' && req.method === 'POST') {
       let body = '';
-      req.on('data', (chunk) => {
-        body += chunk;
-      });
+      req.on('data', (chunk) => { body += chunk; });
       req.on('end', () => {
         try {
           const payload = JSON.parse(body);
@@ -103,9 +152,7 @@ msg.textContent=r.ok?'تم الإرسال بنجاح! جاري التفعيل ع
 
     if (req.url === '/cast' && req.method === 'POST') {
       let body = '';
-      req.on('data', (chunk) => {
-        body += chunk;
-      });
+      req.on('data', (chunk) => { body += chunk; });
       req.on('end', () => {
         try {
           const payload = JSON.parse(body);
@@ -116,7 +163,7 @@ msg.textContent=r.ok?'تم الإرسال بنجاح! جاري التفعيل ع
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true }));
-        } catch (err) {
+        } catch {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Invalid cast payload' }));
         }
@@ -128,12 +175,8 @@ msg.textContent=r.ok?'تم الإرسال بنجاح! جاري التفعيل ع
     res.end();
   });
 
-  castServer.listen(CAST_PORT, '0.0.0.0', () => {
-    console.log(`[Basha IPTV] Companion Cast receiver listening on http://${getLocalIp()}:${CAST_PORT}`);
-  });
-  castServer.on('error', () => {
-    // Port already in use; ignore gracefully
-  });
+  castServer.listen(CAST_PORT, '0.0.0.0');
+  castServer.on('error', () => {});
 }
 
 function createWindow() {
@@ -144,16 +187,16 @@ function createWindow() {
     minHeight: 600,
     backgroundColor: '#07080d',
     title: 'Basha IPTV',
+    icon: path.join(__dirname, '../build/icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      webSecurity: false, // Allow direct IPTV streams without CORS blocks
+      webSecurity: false,
     },
   });
 
-  // Inject clean IPTV headers & strip restrictive CORS headers on stream responses
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     const headers = { ...details.responseHeaders };
     delete headers['access-control-allow-origin'];
@@ -170,15 +213,12 @@ function createWindow() {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
 
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-  });
+  mainWindow.on('closed', () => { mainWindow = null; });
 }
 
 app.whenReady().then(() => {
   startCompanionCastServer();
   createWindow();
-
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
@@ -208,4 +248,18 @@ ipcMain.handle('basha:set-always-on-top', (_e, flag) => {
   if (!mainWindow) return false;
   mainWindow.setAlwaysOnTop(Boolean(flag));
   return Boolean(flag);
+});
+
+ipcMain.handle('basha:discover-tvs', async () => {
+  return await discoverDlnaDevices(2600);
+});
+
+ipcMain.handle('basha:cast-dlna', async (_e, { controlUrl, url, title }) => {
+  return await castUrlToDlna(controlUrl, url, title);
+});
+
+ipcMain.handle('basha:open-chrome-cast', async (_e, { url, title }) => {
+  const castPage = `http://127.0.0.1:${CAST_PORT}/chromecast?url=${encodeURIComponent(url)}&title=${encodeURIComponent(title || 'Basha IPTV')}`;
+  await shell.openExternal(castPage);
+  return { ok: true, url: castPage };
 });

@@ -110,6 +110,15 @@ export interface AppSettings {
   companionCastTarget: string; // e.g. http://192.168.1.50:45890
 }
 
+export interface DlnaDevice {
+  id: string;
+  name: string;
+  manufacturer: string;
+  host: string;
+  controlUrl: string;
+  type: 'dlna';
+}
+
 export interface CastPayload {
   title: string;
   url: string;
@@ -140,6 +149,9 @@ declare global {
       }>;
       toggleFullscreen: () => Promise<boolean>;
       setAlwaysOnTop: (flag: boolean) => Promise<boolean>;
+      discoverTvs?: () => Promise<DlnaDevice[]>;
+      castToDlna?: (payload: { controlUrl: string; url: string; title: string }) => Promise<{ ok: boolean }>;
+      openChromeCast?: (payload: { url: string; title: string }) => Promise<{ ok: boolean; url: string }>;
       onCastReceived: (cb: (payload: CastPayload) => void) => () => void;
       onPlaylistReceived?: (cb: (payload: PlaylistTransferPayload) => void) => () => void;
     };

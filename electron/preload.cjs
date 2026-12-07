@@ -5,6 +5,9 @@ contextBridge.exposeInMainWorld('bashaDesktop', {
   getDeviceInfo: () => ipcRenderer.invoke('basha:get-device-info'),
   toggleFullscreen: () => ipcRenderer.invoke('basha:toggle-fullscreen'),
   setAlwaysOnTop: (flag) => ipcRenderer.invoke('basha:set-always-on-top', flag),
+  discoverTvs: () => ipcRenderer.invoke('basha:discover-tvs'),
+  castToDlna: (payload) => ipcRenderer.invoke('basha:cast-dlna', payload),
+  openChromeCast: (payload) => ipcRenderer.invoke('basha:open-chrome-cast', payload),
   onCastReceived: (cb) => {
     const listener = (_event, payload) => cb(payload);
     ipcRenderer.on('basha:cast-received', listener);

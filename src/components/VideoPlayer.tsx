@@ -15,6 +15,7 @@ import {
   Camera,
   Activity,
   RotateCcw,
+  RotateCw,
   X,
   ListVideo,
   Heart,
@@ -23,10 +24,11 @@ import {
   SkipForward,
   AlertTriangle,
   Loader2,
+  Sparkles,
 } from 'lucide-react';
 import type { AspectRatioMode, ChannelItem } from '../types/iptv';
 import { useAppStore } from '../store/useAppStore';
-import { resolveStreamUrl } from '../services/streamProxy';
+import { isCapacitorNative, resolveStreamUrl } from '../services/streamProxy';
 import { loadSubtitleFileAsVttUrl } from '../services/subtitleUtils';
 
 interface VideoPlayerProps {
@@ -42,6 +44,7 @@ interface VideoPlayerProps {
 
 interface QualityLevel {
   index: number;
+  height: number;
   label: string;
   bitrate: number;
 }
@@ -52,6 +55,24 @@ interface AudioTrackItem {
 }
 
 const ASPECT_MODES: AspectRatioMode[] = ['contain', 'cover', 'fill', '16:9', '4:3'];
+
+const QUALITY_TIERS: Array<{ id: string; label: string; maxHeight: number }> = [
+  { id: 'auto', label: 'Auto (أعلى جودة 4K)', maxHeight: 9999 },
+  { id: '2160', label: '4K UHD (2160p)', maxHeight: 2160 },
+  { id: '1440', label: '2K QHD (1440p)', maxHeight: 1440 },
+  { id: '1080', label: 'Full HD (1080p)', maxHeight: 1080 },
+  { id: '720', label: 'HD (720p)', maxHeight: 720 },
+  { id: '480', label: 'SD (480p)', maxHeight: 480 },
+];
+
+function getResolutionBadge(height: number): string | null {
+  if (height >= 2000) return '4K UHD';
+  if (height >= 1400) return '2K';
+  if (height >= 1000) return '1080p FHD';
+  if (height >= 700) return '720p HD';
+  if (height >= 400) return '480p SD';
+  return null;
+}
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   channel,
@@ -85,6 +106,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isLandscape, setIsLandscape] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
   const [showZapper, setShowZapper] = useState(false);
@@ -92,7 +114,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [retryCount, setRetryCount] = useState(0);
 
   const [qualities, setQualities] = useState<QualityLevel[]>([]);
-  const [currentQuality, setCurrentQuality] = useState(-1); // -1 = Auto
+  const [currentQuality, setCurrentQuality] = useState(-1);
+  const [selectedTier, setSelectedTier] = useState<string>('auto');
   const [audioTracks, setAudioTracks] = useState<AudioTrackItem[]>([]);
   const [currentAudio, setCurrentAudio] = useState(0);
   const [externalSubUrl, setExternalSubUrl] = useState<string | null>(null);
@@ -100,6 +123,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [stats, setStats] = useState({
     engine: 'Native',
     resolution: '—',
+    videoHeight: 0,
     bitrateKbps: 0,
     bufferSec: 0,
     droppedFrames: 0,
@@ -107,19 +131,80 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const isFav = favoriteIds.has(channel.id);
 
-  // Expose video element to parent (used for Remote Playback Cast)
   useEffect(() => {
     onVideoRef?.(videoRef.current);
     return () => onVideoRef?.(null);
   }, [onVideoRef]);
 
-  // Sync external mute override (used in Multi-View)
   useEffect(() => {
     if (mutedOverride !== undefined) {
       setMuted(mutedOverride);
       if (videoRef.current) videoRef.current.muted = mutedOverride;
     }
   }, [mutedOverride]);
+
+  // Auto-Landscape + Fullscreen on Mobile when opening full player
+  useEffect(() => {
+    if (compact) return;
+    const isMobileDevice =
+      isCapacitorNative() ||
+      (typeof window !== 'undefined' &&
+        (window.innerWidth < 900 || /Android|iPhone|iPad/i.test(navigator.userAgent)));
+
+    if (!isMobileDevice) return;
+
+    const enterMobileLandscape = async () => {
+      try {
+        if (containerRef.current && !document.fullscreenElement) {
+          await containerRef.current.requestFullscreen?.();
+          setIsFullscreen(true);
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        const ori = screen.orientation as ScreenOrientation & {
+          lock?: (o: string) => Promise<void>;
+        };
+        await ori?.lock?.('landscape');
+        setIsLandscape(true);
+      } catch {
+        // ignore
+      }
+    };
+
+    void enterMobileLandscape();
+
+    return () => {
+      try {
+        screen.orientation?.unlock?.();
+      } catch {
+        // ignore
+      }
+      if (document.fullscreenElement) {
+        document.exitFullscreen?.().catch(() => {});
+      }
+    };
+  }, [compact]);
+
+  const toggleOrientation = async () => {
+    const ori = screen.orientation as ScreenOrientation & {
+      lock?: (o: string) => Promise<void>;
+    };
+    try {
+      if (isLandscape) {
+        await ori?.lock?.('portrait');
+        setIsLandscape(false);
+        showToast('تم التحويل للوضع الرأسي');
+      } else {
+        await ori?.lock?.('landscape');
+        setIsLandscape(true);
+        showToast('تم التحويل للوضع العرضي');
+      }
+    } catch {
+      await toggleFullscreen();
+    }
+  };
 
   const cleanupEngines = useCallback(() => {
     if (hlsRef.current) {
@@ -133,13 +218,23 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         mpegtsRef.current.detachMediaElement();
         mpegtsRef.current.destroy();
       } catch {
-        // ignore cleanup errors
+        // ignore
       }
       mpegtsRef.current = null;
     }
   }, []);
 
-  // Initialize playback engine for channel
+  const playNativeDirect = useCallback(
+    (video: HTMLVideoElement, url: string, label: string) => {
+      cleanupEngines();
+      setStats((s) => ({ ...s, engine: label }));
+      video.src = url;
+      video.load();
+      video.play().catch(() => setPlaying(false));
+    },
+    [cleanupEngines]
+  );
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !channel.url) return;
@@ -149,6 +244,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setBuffering(true);
     setQualities([]);
     setCurrentQuality(-1);
+    setSelectedTier('auto');
     setAudioTracks([]);
 
     const resolvedUrl = resolveStreamUrl(
@@ -157,34 +253,71 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       settings.customUserAgent
     );
     const lowerRaw = channel.url.toLowerCase();
+    const onAndroidNative = isCapacitorNative();
+
+    const isDirectVodFile = /\.(mp4|mkv|webm|mov|m4v|avi)(\?|$)/i.test(lowerRaw);
     const isHls =
-      lowerRaw.includes('.m3u8') ||
-      lowerRaw.includes('/hls/') ||
-      (channel.kind === 'live' && !lowerRaw.endsWith('.ts') && !lowerRaw.endsWith('.mp4'));
+      !isDirectVodFile &&
+      (lowerRaw.includes('.m3u8') ||
+        lowerRaw.includes('/hls/') ||
+        (channel.kind === 'live' && !lowerRaw.endsWith('.ts')));
     const isMpegTs = lowerRaw.endsWith('.ts') && mpegts.isSupported();
 
+    // Direct VOD files or non-m3u8 VOD on Android -> native hardware player (zero CORS hangs!)
+    if (
+      isDirectVodFile ||
+      (onAndroidNative && channel.kind !== 'live' && !lowerRaw.includes('.m3u8'))
+    ) {
+      playNativeDirect(video, resolvedUrl, 'Native Hardware Player');
+      return () => cleanupEngines();
+    }
+
+    // On Android native, prefer native HLS if supported (bypasses WebView XHR CORS completely!)
+    const canNativeHls = Boolean(video.canPlayType('application/vnd.apple.mpegurl'));
+    if (onAndroidNative && isHls && canNativeHls) {
+      playNativeDirect(video, resolvedUrl, 'Android Native HLS');
+      return () => cleanupEngines();
+    }
+
     if (isHls && Hls.isSupported()) {
-      setStats((s) => ({ ...s, engine: 'HLS.js (Pro ABR)' }));
+      setStats((s) => ({ ...s, engine: 'HLS.js (Pro 4K ABR)' }));
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: settings.lowLatencyMode,
+        startLevel: -1,
+        abrEwmaDefaultEstimate: 20_000_000, // Start at highest crisp 1080p/4K quality
+        capLevelToPlayerSize: false,
         backBufferLength: 30,
-        maxBufferLength: 30,
-        manifestLoadingMaxRetry: 4,
-        levelLoadingMaxRetry: 4,
-        fragLoadingMaxRetry: 4,
+        maxBufferLength: 45,
+        maxMaxBufferLength: 90,
+        manifestLoadingMaxRetry: 3,
+        levelLoadingMaxRetry: 3,
+        fragLoadingMaxRetry: 3,
       });
       hlsRef.current = hls;
       hls.loadSource(resolvedUrl);
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
-        const levels: QualityLevel[] = data.levels.map((lvl, idx) => ({
-          index: idx,
-          label: lvl.height ? `${lvl.height}p` : `${Math.round(lvl.bitrate / 1000)}k`,
-          bitrate: lvl.bitrate,
-        }));
+        const levels: QualityLevel[] = data.levels
+          .map((lvl, idx) => ({
+            index: idx,
+            height: lvl.height || 0,
+            label:
+              lvl.height >= 2000
+                ? '4K (2160p)'
+                : lvl.height
+                  ? `${lvl.height}p`
+                  : `${Math.round(lvl.bitrate / 1000)}k`,
+            bitrate: lvl.bitrate,
+          }))
+          .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
+
         setQualities(levels);
+        if (levels.length > 0) {
+          hls.currentLevel = -1;
+          hls.autoLevelCapping = -1;
+        }
         video.play().catch(() => setPlaying(false));
       });
 
@@ -209,16 +342,23 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       hls.on(Hls.Events.ERROR, (_e, data) => {
         if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && settings.autoReconnect) {
-          hls.startLoad();
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          if (onAndroidNative || data.response?.code === 0) {
+            playNativeDirect(video, resolvedUrl, 'Native Fallback');
+            return;
+          }
+          if (settings.autoReconnect) {
+            hls.startLoad();
+            return;
+          }
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           hls.recoverMediaError();
-        } else {
-          setErrorMsg(`تعذر تشغيل البث (${data.details})`);
-          setBuffering(false);
+          return;
         }
+        setErrorMsg(`تعذر تشغيل البث (${data.details})`);
+        setBuffering(false);
       });
-    } else if (isMpegTs) {
+    } else if (isMpegTs && !onAndroidNative) {
       setStats((s) => ({ ...s, engine: 'MPEG-TS Live' }));
       const player = mpegts.createPlayer(
         {
@@ -235,14 +375,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       player.attachMediaElement(video);
       player.load();
       Promise.resolve(player.play()).catch(() => setPlaying(false));
-      player.on(mpegts.Events.ERROR, (_type, detail) => {
-        setErrorMsg(`خطأ في بث MPEG-TS (${String(detail)})`);
-        setBuffering(false);
+      player.on(mpegts.Events.ERROR, () => {
+        playNativeDirect(video, resolvedUrl, 'Native TS Fallback');
       });
     } else {
-      setStats((s) => ({ ...s, engine: 'Native HTML5' }));
-      video.src = resolvedUrl;
-      video.play().catch(() => setPlaying(false));
+      playNativeDirect(video, resolvedUrl, 'Native HTML5');
     }
 
     return () => {
@@ -257,9 +394,39 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     settings.autoReconnect,
     retryCount,
     cleanupEngines,
+    playNativeDirect,
   ]);
 
-  // Stats polling & watch progress save
+  const applyQualityTier = (tierId: string, maxHeight: number) => {
+    setSelectedTier(tierId);
+    const hls = hlsRef.current;
+    if (!hls || qualities.length === 0) {
+      showToast(
+        tierId === 'auto'
+          ? 'الجودة: تلقائي (أعلى دقة متاحة من المصدر)'
+          : `تم ضبط أقصى جودة مفضلة: ${maxHeight}p (حسب توفرها في المصدر)`
+      );
+      return;
+    }
+
+    if (tierId === 'auto') {
+      hls.currentLevel = -1;
+      hls.autoLevelCapping = -1;
+      setCurrentQuality(-1);
+      showToast('الجودة: تلقائي (أعلى جودة حتى 4K)');
+      return;
+    }
+
+    const matching =
+      qualities.find((q) => q.height > 0 && q.height <= maxHeight) ||
+      qualities[qualities.length - 1];
+    if (matching) {
+      hls.currentLevel = matching.index;
+      setCurrentQuality(matching.index);
+      showToast(`تم التحويل إلى جودة ${matching.label}`);
+    }
+  };
+
   useEffect(() => {
     const interval = window.setInterval(() => {
       const video = videoRef.current;
@@ -275,6 +442,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           video.videoWidth && video.videoHeight
             ? `${video.videoWidth}×${video.videoHeight}`
             : prev.resolution,
+        videoHeight: video.videoHeight || prev.videoHeight,
         bufferSec: Number(buffered.toFixed(1)),
         droppedFrames: q?.droppedVideoFrames ?? prev.droppedFrames,
       }));
@@ -286,7 +454,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => window.clearInterval(interval);
   }, [channel, recordWatchProgress]);
 
-  // Auto-hide controls on mouse idle
   const bumpControls = useCallback(() => {
     setShowControls(true);
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
@@ -297,7 +464,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [compact, showSettingsMenu, showZapper]);
 
-  // Keyboard & Android TV Remote shortcuts
   useEffect(() => {
     if (compact) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -309,17 +475,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         case ' ':
         case 'k':
           e.preventDefault();
-          if (video.paused) {
-            video.play();
-          } else {
-            video.pause();
-          }
+          if (video.paused) video.play();
+          else video.pause();
           bumpControls();
           break;
         case 'f':
         case 'F':
           e.preventDefault();
-          toggleFullscreen();
+          void toggleFullscreen();
           break;
         case 'm':
         case 'M':
@@ -353,11 +516,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const togglePlay = () => {
     const video = videoRef.current;
     if (!video) return;
-    if (video.paused) {
-      video.play().catch(() => {});
-    } else {
-      video.pause();
-    }
+    if (video.paused) video.play().catch(() => {});
+    else video.pause();
   };
 
   const toggleFullscreen = async () => {
@@ -439,16 +599,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const h = Math.floor(sec / 3600);
     const m = Math.floor((sec % 3600) / 60);
     const s = Math.floor(sec % 60);
-    if (h > 0) {
-      return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-    }
+    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
+
+  const resBadge = getResolutionBadge(stats.videoHeight);
 
   return (
     <div
       ref={containerRef}
       onMouseMove={bumpControls}
+      onTouchStart={bumpControls}
       onClick={() => compact && onExpand?.()}
       className="relative w-full h-full bg-black overflow-hidden select-none group"
     >
@@ -456,8 +617,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         ref={videoRef}
         className={`w-full h-full ${videoObjectFitClass} transition-all`}
         playsInline
+        autoPlay
         muted={muted}
-        crossOrigin="anonymous"
         onPlay={() => {
           setPlaying(true);
           setBuffering(false);
@@ -470,7 +631,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
         onError={() => {
           if (!hlsRef.current && !mpegtsRef.current) {
-            setErrorMsg('تعذر تشغيل هذا الرابط. جرّب تفعيل البروكسي من الإعدادات أو أعد المحاولة.');
+            setErrorMsg('تعذر تشغيل هذا الرابط. جرّب إعادة المحاولة أو تأكد من اتصال الإنترنت.');
             setBuffering(false);
           }
         }}
@@ -486,7 +647,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         )}
       </video>
 
-      {/* Buffering Spinner */}
       {buffering && !errorMsg && (
         <div className="absolute inset-0 flex items-center justify-center bg-black/40 pointer-events-none">
           <div className="flex flex-col items-center gap-2">
@@ -496,7 +656,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Error Overlay */}
       {errorMsg && (
         <div className="absolute inset-0 flex items-center justify-center bg-black/80 p-4 text-center z-20">
           <div className="max-w-sm space-y-3">
@@ -516,7 +675,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Stats for Nerds */}
       {showStats && !compact && (
         <div className="absolute top-16 left-4 z-20 rounded-xl bg-black/75 border border-white/10 px-3.5 py-2.5 text-xs font-mono text-emerald-300 space-y-1 backdrop-blur-md">
           <div>ENGINE: {stats.engine}</div>
@@ -527,7 +685,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Compact Top Overlay (Multi-View) */}
       {compact && (
         <div className="absolute top-0 inset-x-0 p-2.5 bg-gradient-to-b from-black/80 to-transparent flex items-center justify-between">
           <div className="flex items-center gap-2 min-w-0">
@@ -540,43 +697,47 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Full Pro Controls Overlay */}
       {!compact && (
         <div
           className={`absolute inset-0 flex flex-col justify-between transition-opacity duration-300 ${
             showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
-          {/* Top Bar */}
-          <div className="p-4 sm:p-5 bg-gradient-to-b from-black/85 via-black/40 to-transparent flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
+          <div className="p-3 sm:p-5 bg-gradient-to-b from-black/85 via-black/40 to-transparent flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
               {channel.logo && (
                 <img
                   src={channel.logo}
                   alt={channel.name}
-                  className="w-10 h-10 rounded-xl object-cover bg-white/10 shrink-0"
+                  className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl object-cover bg-white/10 shrink-0"
                   onError={(e) => {
                     (e.currentTarget as HTMLImageElement).style.display = 'none';
                   }}
                 />
               )}
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <h2 className="text-base sm:text-lg font-bold text-white truncate">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="text-sm sm:text-lg font-bold text-white truncate">
                     {channel.name}
                   </h2>
                   {channel.kind === 'live' && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600/90 text-[10px] font-bold uppercase tracking-wider text-white">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600/90 text-[10px] font-bold uppercase text-white">
                       <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
                       LIVE
                     </span>
                   )}
+                  {resBadge && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/25 border border-amber-400/50 text-[10px] font-extrabold text-amber-300">
+                      <Sparkles className="w-2.5 h-2.5" />
+                      {resBadge}
+                    </span>
+                  )}
                 </div>
-                <p className="text-xs text-slate-300 truncate">{channel.group}</p>
+                <p className="text-[11px] text-slate-300 truncate">{channel.group}</p>
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 sm:gap-2">
+            <div className="flex items-center gap-1.5">
               <button
                 onClick={() => void toggleFavorite(channel.id)}
                 title="المفضلة"
@@ -586,7 +747,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     : 'bg-white/10 hover:bg-white/20 text-white'
                 }`}
               >
-                <Heart className={`w-5 h-5 ${isFav ? 'fill-current' : ''}`} />
+                <Heart className={`w-4 h-4 sm:w-5 sm:h-5 ${isFav ? 'fill-current' : ''}`} />
               </button>
 
               {channelList.length > 0 && (
@@ -595,14 +756,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   title="قائمة القنوات السريعة"
                   className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white transition"
                 >
-                  <ListVideo className="w-5 h-5" />
+                  <ListVideo className="w-4 h-4 sm:w-5 sm:h-5" />
                 </button>
               )}
 
               <button
                 onClick={() => setCastModalOpen(true)}
                 title="إرسال للتليفزيون (Cast)"
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-violet-600/90 hover:bg-violet-500 text-white text-xs font-bold transition shadow-lg shadow-violet-600/30"
+                className="flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl bg-violet-600/90 hover:bg-violet-500 text-white text-xs font-bold transition shadow-lg shadow-violet-600/30"
               >
                 <Cast className="w-4 h-4" />
                 <span className="hidden sm:inline">Cast</span>
@@ -614,15 +775,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   title="إغلاق المشغل"
                   className="p-2 rounded-xl bg-white/10 hover:bg-rose-500/80 text-white transition"
                 >
-                  <X className="w-5 h-5" />
+                  <X className="w-4 h-4 sm:w-5 sm:h-5" />
                 </button>
               )}
             </div>
           </div>
 
-          {/* Bottom Controls */}
-          <div className="p-4 sm:p-5 bg-gradient-to-t from-black/90 via-black/55 to-transparent space-y-3">
-            {/* Progress Bar for Movies/Series */}
+          <div className="p-3 sm:p-5 bg-gradient-to-t from-black/90 via-black/55 to-transparent space-y-2.5">
             {channel.kind !== 'live' && duration > 0 && (
               <div className="flex items-center gap-3 text-xs text-slate-300">
                 <span className="font-mono">{formatTime(currentTime)}</span>
@@ -643,13 +802,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             )}
 
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              {/* Playback & Volume */}
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2">
                 <button
                   onClick={togglePlay}
-                  className="p-2.5 rounded-xl bg-white text-slate-950 hover:bg-violet-200 transition"
+                  className="p-2 sm:p-2.5 rounded-xl bg-white text-slate-950 hover:bg-violet-200 transition"
                 >
-                  {playing ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5" />}
+                  {playing ? (
+                    <Pause className="w-4 h-4 sm:w-5 sm:h-5" />
+                  ) : (
+                    <Play className="w-4 h-4 sm:w-5 sm:h-5" />
+                  )}
                 </button>
 
                 {channel.kind !== 'live' && (
@@ -684,9 +846,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
                 >
                   {muted || volume === 0 ? (
-                    <VolumeX className="w-5 h-5" />
+                    <VolumeX className="w-4 h-4 sm:w-5 sm:h-5" />
                   ) : (
-                    <Volume2 className="w-5 h-5" />
+                    <Volume2 className="w-4 h-4 sm:w-5 sm:h-5" />
                   )}
                 </button>
 
@@ -705,12 +867,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       videoRef.current.muted = v === 0;
                     }
                   }}
-                  className="w-20 sm:w-24 accent-violet-500 cursor-pointer"
+                  className="hidden sm:block w-24 accent-violet-500 cursor-pointer"
                 />
               </div>
 
-              {/* Pro Tools */}
               <div className="flex items-center gap-1.5 relative">
+                <button
+                  onClick={toggleOrientation}
+                  title="تدوير الشاشة (أفقي / رأسي)"
+                  className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white sm:hidden"
+                >
+                  <RotateCw className="w-4 h-4" />
+                </button>
+
                 <label
                   title="تحميل ملف ترجمة خارجي (.srt / .vtt)"
                   className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white cursor-pointer"
@@ -735,7 +904,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 <button
                   onClick={takeScreenshot}
                   title="لقطة شاشة"
-                  className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
+                  className="hidden sm:inline-flex p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
                 >
                   <Camera className="w-4 h-4" />
                 </button>
@@ -744,7 +913,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   onClick={() => setShowStats((s) => !s)}
                   title="معلومات البث (Stats)"
                   className={`p-2 rounded-xl transition ${
-                    showStats ? 'bg-emerald-500/30 text-emerald-300' : 'bg-white/10 hover:bg-white/20 text-white'
+                    showStats
+                      ? 'bg-emerald-500/30 text-emerald-300'
+                      : 'bg-white/10 hover:bg-white/20 text-white'
                   }`}
                 >
                   <Activity className="w-4 h-4" />
@@ -753,17 +924,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 <button
                   onClick={togglePiP}
                   title="صورة داخل صورة (PiP)"
-                  className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
+                  className="hidden sm:inline-flex p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
                 >
                   <PictureInPicture2 className="w-4 h-4" />
                 </button>
 
                 <button
                   onClick={() => setShowSettingsMenu((m) => !m)}
-                  title="الجودة والصوت"
-                  className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
+                  title="الجودة (480p - 4K) والصوت"
+                  className="px-2.5 py-2 rounded-xl bg-violet-600/80 hover:bg-violet-500 text-white text-xs font-bold flex items-center gap-1"
                 >
                   <Settings2 className="w-4 h-4" />
+                  <span>{resBadge || 'الجودة'}</span>
                 </button>
 
                 <button
@@ -778,46 +950,69 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   )}
                 </button>
 
-                {/* Quality & Audio Popover */}
                 {showSettingsMenu && (
-                  <div className="absolute bottom-12 left-0 w-60 rounded-2xl glass-panel p-3.5 shadow-2xl z-30 space-y-3 text-xs">
+                  <div className="absolute bottom-12 left-0 w-64 rounded-2xl glass-panel p-3.5 shadow-2xl z-30 space-y-3 text-xs">
                     <div>
-                      <div className="text-slate-400 font-semibold mb-1.5">الجودة (Quality)</div>
-                      <div className="flex flex-wrap gap-1.5">
-                        <button
-                          onClick={() => {
-                            if (hlsRef.current) hlsRef.current.currentLevel = -1;
-                            setCurrentQuality(-1);
-                          }}
-                          className={`px-2.5 py-1 rounded-lg ${
-                            currentQuality === -1
-                              ? 'bg-violet-600 text-white font-bold'
-                              : 'bg-white/10 text-slate-200 hover:bg-white/20'
-                          }`}
-                        >
-                          Auto
-                        </button>
-                        {qualities.map((q) => (
+                      <div className="text-slate-300 font-bold mb-2 flex items-center justify-between">
+                        <span>اختيار الجودة (480p – 4K)</span>
+                        {stats.resolution !== '—' && (
+                          <span className="text-[10px] font-mono text-emerald-300">
+                            {stats.resolution}
+                          </span>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        {QUALITY_TIERS.map((tier) => (
                           <button
-                            key={q.index}
-                            onClick={() => {
-                              if (hlsRef.current) hlsRef.current.currentLevel = q.index;
-                              setCurrentQuality(q.index);
-                            }}
-                            className={`px-2.5 py-1 rounded-lg ${
-                              currentQuality === q.index
+                            key={tier.id}
+                            onClick={() => applyQualityTier(tier.id, tier.maxHeight)}
+                            className={`w-full text-start px-3 py-1.5 rounded-lg flex items-center justify-between transition ${
+                              selectedTier === tier.id
                                 ? 'bg-violet-600 text-white font-bold'
-                                : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                                : 'bg-white/5 hover:bg-white/15 text-slate-200'
                             }`}
                           >
-                            {q.label}
+                            <span>{tier.label}</span>
+                            {tier.id === '2160' && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/30 text-amber-300 font-extrabold">
+                                UHD
+                              </span>
+                            )}
                           </button>
                         ))}
                       </div>
+
+                      {qualities.length > 0 && (
+                        <div className="mt-2 pt-2 border-t border-white/10">
+                          <div className="text-[10px] text-slate-400 mb-1">
+                            جودات البث المتاحة مباشرة:
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {qualities.map((q) => (
+                              <button
+                                key={q.index}
+                                onClick={() => {
+                                  if (hlsRef.current) hlsRef.current.currentLevel = q.index;
+                                  setCurrentQuality(q.index);
+                                  setSelectedTier('custom');
+                                  showToast(`تم اختيار جودة ${q.label}`);
+                                }}
+                                className={`px-2 py-1 rounded-md text-[11px] ${
+                                  currentQuality === q.index
+                                    ? 'bg-emerald-600 text-white font-bold'
+                                    : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                                }`}
+                              >
+                                {q.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {audioTracks.length > 0 && (
-                      <div>
+                      <div className="pt-2 border-t border-white/10">
                         <div className="text-slate-400 font-semibold mb-1.5">الصوت (Audio)</div>
                         <div className="space-y-1">
                           {audioTracks.map((a) => (
@@ -847,7 +1042,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Quick Channel Zapper Drawer */}
       {showZapper && !compact && (
         <div className="absolute inset-y-0 right-0 w-72 sm:w-80 glass-panel z-30 flex flex-col">
           <div className="p-4 border-b border-white/10 flex items-center justify-between">
