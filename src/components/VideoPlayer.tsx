@@ -324,12 +324,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       return () => cleanupEngines();
     }
 
-    const canNativeHls = Boolean(video.canPlayType('application/vnd.apple.mpegurl'));
-    if (onAndroidNative && isHls && canNativeHls) {
-      playNativeDirect(video, resolvedUrl, 'Android Native HLS');
-      return () => cleanupEngines();
-    }
-
     if (isHls && Hls.isSupported()) {
       setStats((s) => ({ ...s, engine: 'HLS.js (Pro ABR)' }));
       const hls = new Hls({
@@ -407,7 +401,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         setErrorMsg(`تعذر تشغيل البث (${data.details})`);
         setBuffering(false);
       });
-    } else if (isMpegTs && !onAndroidNative) {
+    } else if (isMpegTs) {
       setStats((s) => ({ ...s, engine: 'MPEG-TS Live' }));
       const player = mpegts.createPlayer(
         {
@@ -699,6 +693,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               <RotateCcw className="w-4 h-4" />
               إعادة المحاولة
             </button>
+            <a href={channel.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-sm font-semibold transition ms-2">فتح في مشغل خارجي (VLC)</a>
           </div>
         </div>
       )}
