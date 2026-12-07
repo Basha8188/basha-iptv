@@ -138,6 +138,10 @@ export interface PlaylistTransferPayload {
 
 declare global {
   interface Window {
+    BashaAndroid?: {
+      openNativePlayer: (url: string, title: string, userAgent: string) => void;
+      setLandscape: (landscape: boolean) => void;
+    };
     bashaDesktop?: {
       isElectron: boolean;
       getDeviceInfo: () => Promise<{

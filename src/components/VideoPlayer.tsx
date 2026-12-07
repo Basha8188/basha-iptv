@@ -198,6 +198,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!isMobileDevice) return;
 
     const enterMobileLandscape = async () => {
+      window.BashaAndroid?.setLandscape?.(true);
       try {
         if (containerRef.current && !document.fullscreenElement) {
           await containerRef.current.requestFullscreen?.();
@@ -221,6 +222,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     return () => {
       try {
+        window.BashaAndroid?.setLandscape?.(false);
         screen.orientation?.unlock?.();
       } catch {
         // ignore

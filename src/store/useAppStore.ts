@@ -302,6 +302,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ pendingProtectedChannel: channel });
       return;
     }
+        if (openModal && window.BashaAndroid?.openNativePlayer && channel.url) {
+      set({ activeChannel: channel, playerOpen: false });
+      void get().recordWatchProgress(channel, 0, 0);
+      window.BashaAndroid.openNativePlayer(
+        channel.url,
+        channel.name,
+        settings.customUserAgent || 'BashaIPTV/2.0 (SmartTV; Android TV)'
+      );
+      return;
+    }
     set({ activeChannel: channel, playerOpen: openModal });
     void get().recordWatchProgress(channel, 0, 0);
   },

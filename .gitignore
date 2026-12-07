@@ -7,3 +7,7 @@ android/.gradle/
 android/app/build/
 android/build/
 android/local.properties
+android/keystore.properties
+*.p12
+*.jks
+*.keystore
