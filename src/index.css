@@ -1,0 +1,55 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: 'Cairo', 'Inter', system-ui, -apple-system, sans-serif;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+    background-color: #07080d;
+    color: #f1f5f9;
+  }
+
+  /* Sleek dark scrollbars */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.2);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(139, 92, 246, 0.55);
+  }
+}
+
+/* Android TV D-Pad Focus Ring */
+.tv-mode button:focus-visible,
+.tv-mode a:focus-visible,
+.tv-mode input:focus-visible,
+.tv-mode [tabindex="0"]:focus-visible {
+  outline: 3px solid #8b5cf6 !important;
+  outline-offset: 2px;
+  transform: scale(1.03);
+  box-shadow: 0 0 24px rgba(139, 92, 246, 0.55);
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+/* Cinematic glass panel */
+.glass-panel {
+  background: linear-gradient(
+    145deg,
+    rgba(19, 22, 34, 0.88) 0%,
+    rgba(11, 13, 21, 0.94) 100%
+  );
+  backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}

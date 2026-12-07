@@ -1,0 +1,211 @@
+const { app, BrowserWindow, ipcMain, session } = require('electron');
+const path = require('node:path');
+const http = require('node:http');
+const os = require('node:os');
+
+let mainWindow = null;
+let castServer = null;
+const CAST_PORT = 45890;
+
+function getLocalIp() {
+  const interfaces = os.networkInterfaces();
+  for (const name of Object.keys(interfaces)) {
+    for (const iface of interfaces[name] || []) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        return iface.address;
+      }
+    }
+  }
+  return '127.0.0.1';
+}
+
+function startCompanionCastServer() {
+  if (castServer) return;
+  castServer = http.createServer((req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (req.url === '/ping') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          app: 'Basha IPTV',
+          device: os.hostname(),
+          platform: process.platform,
+          version: app.getVersion(),
+        })
+      );
+      return;
+    }
+
+    if (req.url === '/pair' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Basha IPTV — إرسال اشتراك للتليفزيون</title>
+<style>
+body{margin:0;font-family:system-ui,sans-serif;background:#07080d;color:#f1f5f9;padding:20px;display:flex;justify-content:center}
+.card{width:100%;max-width:420px;background:#111422;border:1px solid rgba(255,255,255,.1);border-radius:20px;padding:22px}
+h1{font-size:20px;margin:0 0 6px;color:#c4b5fd}p{font-size:13px;color:#94a3b8;margin:0 0 16px}
+label{display:block;font-size:12px;margin:10px 0 4px;color:#cbd5e1}
+input,select{width:100%;box-sizing:border-box;padding:11px;border-radius:12px;border:1px solid rgba(255,255,255,.15);background:#07080d;color:#fff;font-size:14px}
+button{width:100%;margin-top:16px;padding:13px;border:0;border-radius:14px;background:linear-gradient(90deg,#7c3aed,#c026d3);color:#fff;font-weight:700;font-size:15px;cursor:pointer}
+.msg{margin-top:12px;font-size:13px;color:#6ee7b7;text-align:center}
+</style></head><body><div class="card">
+<h1>Basha IPTV — نقل سريع</h1>
+<p>أدخل بيانات اشتراكك من الموبايل وسيتم إضافتها فورًا على الشاشة.</p>
+<label>نوع الاشتراك</label>
+<select id="type" onchange="toggle()"><option value="xtream">Xtream Codes API</option><option value="m3u">رابط M3U / M3U8</option><option value="stalker">Stalker Portal (MAC)</option></select>
+<label>اسم القائمة</label><input id="name" placeholder="مثال: اشتراك البيت"/>
+<label>الرابط (Server / M3U / Portal URL)</label><input id="url" dir="ltr" placeholder="http://..."/>
+<div id="xt"><label>Username</label><input id="u" dir="ltr"/><label>Password</label><input id="p" type="password" dir="ltr"/></div>
+<div id="st" style="display:none"><label>MAC Address</label><input id="mac" dir="ltr" placeholder="00:1A:79:12:34:56"/></div>
+<button onclick="send()">إرسال الآن للتليفزيون / اللاب</button>
+<div class="msg" id="msg"></div>
+</div><script>
+function toggle(){var t=document.getElementById('type').value;document.getElementById('xt').style.display=t==='xtream'?'block':'none';document.getElementById('st').style.display=t==='stalker'?'block':'none';}
+async function send(){var b={type:type.value,name:name.value,url:url.value,username:u.value,password:p.value,macAddress:mac.value};
+var r=await fetch('/transfer-playlist',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+msg.textContent=r.ok?'تم الإرسال بنجاح! جاري التفعيل على الشاشة...':'حدث خطأ أثناء الإرسال';}
+</script></body></html>`);
+      return;
+    }
+
+    if (req.url === '/transfer-playlist' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        try {
+          const payload = JSON.parse(body);
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('basha:playlist-received', payload);
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.focus();
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid playlist payload' }));
+        }
+      });
+      return;
+    }
+
+    if (req.url === '/cast' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        try {
+          const payload = JSON.parse(body);
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('basha:cast-received', payload);
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.focus();
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid cast payload' }));
+        }
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  castServer.listen(CAST_PORT, '0.0.0.0', () => {
+    console.log(`[Basha IPTV] Companion Cast receiver listening on http://${getLocalIp()}:${CAST_PORT}`);
+  });
+  castServer.on('error', () => {
+    // Port already in use; ignore gracefully
+  });
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1380,
+    height: 860,
+    minWidth: 960,
+    minHeight: 600,
+    backgroundColor: '#07080d',
+    title: 'Basha IPTV',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: false, // Allow direct IPTV streams without CORS blocks
+    },
+  });
+
+  // Inject clean IPTV headers & strip restrictive CORS headers on stream responses
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const headers = { ...details.responseHeaders };
+    delete headers['access-control-allow-origin'];
+    delete headers['Access-Control-Allow-Origin'];
+    headers['Access-Control-Allow-Origin'] = ['*'];
+    headers['Access-Control-Allow-Headers'] = ['*'];
+    callback({ responseHeaders: headers });
+  });
+
+  const isDev = !app.isPackaged;
+  if (isDev) {
+    mainWindow.loadURL('http://localhost:5173');
+  } else {
+    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+  }
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+app.whenReady().then(() => {
+  startCompanionCastServer();
+  createWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (castServer) castServer.close();
+  if (process.platform !== 'darwin') app.quit();
+});
+
+ipcMain.handle('basha:get-device-info', () => ({
+  isElectron: true,
+  hostname: os.hostname(),
+  ip: getLocalIp(),
+  castPort: CAST_PORT,
+  platform: process.platform,
+}));
+
+ipcMain.handle('basha:toggle-fullscreen', () => {
+  if (!mainWindow) return false;
+  const next = !mainWindow.isFullScreen();
+  mainWindow.setFullScreen(next);
+  return next;
+});
+
+ipcMain.handle('basha:set-always-on-top', (_e, flag) => {
+  if (!mainWindow) return false;
+  mainWindow.setAlwaysOnTop(Boolean(flag));
+  return Boolean(flag);
+});

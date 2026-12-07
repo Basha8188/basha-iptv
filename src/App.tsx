@@ -1,0 +1,287 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Tv,
+  Film,
+  Clapperboard,
+  LayoutGrid,
+  CalendarClock,
+  Heart,
+  FolderKanban,
+  Settings,
+  Search,
+  Cast,
+  Plus,
+  Sparkles,
+  QrCode,
+} from 'lucide-react';
+import { useAppStore, type NavTab } from './store/useAppStore';
+import { db } from './db/database';
+import type { ChannelItem } from './types/iptv';
+import { LiveTvView } from './components/LiveTvView';
+import { VodGridView } from './components/VodGridView';
+import { MultiViewScreen } from './components/MultiViewScreen';
+import { EpgGuideView } from './components/EpgGuideView';
+import { PlaylistsView, SettingsView } from './components/PlaylistsAndSettingsView';
+import { VideoPlayer } from './components/VideoPlayer';
+import { CastModal } from './components/CastModal';
+import { AddPlaylistModal } from './components/AddPlaylistModal';
+import { ParentalPinModal } from './components/ParentalPinModal';
+import { QrTransferModal } from './components/QrTransferModal';
+
+const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
+  { id: 'live', label: 'البث المباشر', icon: <Tv className="w-5 h-5" /> },
+  { id: 'movies', label: 'الأفلام', icon: <Film className="w-5 h-5" /> },
+  { id: 'series', label: 'المسلسلات', icon: <Clapperboard className="w-5 h-5" /> },
+  { id: 'multiview', label: 'Multi-View', icon: <LayoutGrid className="w-5 h-5" /> },
+  { id: 'epg', label: 'دليل القنوات', icon: <CalendarClock className="w-5 h-5" /> },
+  { id: 'favorites', label: 'المفضلة', icon: <Heart className="w-5 h-5" /> },
+  { id: 'playlists', label: 'الاشتراكات', icon: <FolderKanban className="w-5 h-5" /> },
+  { id: 'settings', label: 'الإعدادات', icon: <Settings className="w-5 h-5" /> },
+];
+
+export default function App() {
+  const init = useAppStore((s) => s.init);
+  const activeTab = useAppStore((s) => s.activeTab);
+  const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const playlists = useAppStore((s) => s.playlists);
+  const activePlaylistId = useAppStore((s) => s.activePlaylistId);
+  const setActivePlaylist = useAppStore((s) => s.setActivePlaylist);
+  const globalSearch = useAppStore((s) => s.globalSearch);
+  const setGlobalSearch = useAppStore((s) => s.setGlobalSearch);
+  const activeChannel = useAppStore((s) => s.activeChannel);
+  const playerOpen = useAppStore((s) => s.playerOpen);
+  const closePlayer = useAppStore((s) => s.closePlayer);
+  const playChannel = useAppStore((s) => s.playChannel);
+  const playCastPayload = useAppStore((s) => s.playCastPayload);
+  const handleTransferredPlaylist = useAppStore((s) => s.handleTransferredPlaylist);
+  const setCastModalOpen = useAppStore((s) => s.setCastModalOpen);
+  const setQrModalOpen = useAppStore((s) => s.setQrModalOpen);
+  const setAddPlaylistModalOpen = useAppStore((s) => s.setAddPlaylistModalOpen);
+  const settings = useAppStore((s) => s.settings);
+  const toastMessage = useAppStore((s) => s.toastMessage);
+
+  const [activeVideoEl, setActiveVideoEl] = useState<HTMLVideoElement | null>(null);
+  const [zapperList, setZapperList] = useState<ChannelItem[]>([]);
+
+  useEffect(() => {
+    void init();
+  }, [init]);
+
+  // Listen for Companion Cast & QR Playlist Transfer payloads sent from Mobile -> Desktop/TV
+  useEffect(() => {
+    const unsubCast = window.bashaDesktop?.onCastReceived?.((payload) => {
+      playCastPayload(payload);
+    });
+    const unsubPlaylist = window.bashaDesktop?.onPlaylistReceived?.((payload) => {
+      void handleTransferredPlaylist(payload);
+    });
+    return () => {
+      unsubCast?.();
+      unsubPlaylist?.();
+    };
+  }, [playCastPayload, handleTransferredPlaylist]);
+
+  // Load quick-zapper list for active playlist
+  useEffect(() => {
+    if (!activePlaylistId) return;
+    db.channels
+      .where('[playlistId+kind]')
+      .equals([activePlaylistId, 'live'])
+      .limit(150)
+      .toArray()
+      .then(setZapperList);
+  }, [activePlaylistId]);
+
+  const isTvMode = settings.layoutMode === 'tv';
+
+  return (
+    <div
+      className={`h-screen w-screen flex flex-col md:flex-row bg-[#07080d] text-slate-100 overflow-hidden ${
+        isTvMode ? 'tv-mode' : ''
+      }`}
+    >
+      {/* Desktop / Android TV Sidebar */}
+      <aside className="hidden md:flex w-64 shrink-0 flex-col bg-[#0b0d15] border-e border-white/10 p-3.5 gap-4">
+        {/* Brand */}
+        <div className="flex items-center gap-3 px-2 py-1">
+          <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-violet-600 to-fuchsia-600 flex items-center justify-center shadow-lg shadow-violet-600/35">
+            <Sparkles className="w-5 h-5 text-white" />
+          </div>
+          <div>
+            <div className="text-base font-black tracking-tight text-white">Basha IPTV</div>
+            <div className="text-[10px] font-semibold text-violet-300">PRO STREAMING SUITE</div>
+          </div>
+        </div>
+
+        {/* Active Playlist Selector */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between px-1">
+            <span className="text-[10px] font-bold text-slate-400 uppercase">القائمة النشطة</span>
+            <button
+              onClick={() => setAddPlaylistModalOpen(true)}
+              className="text-[11px] text-violet-400 hover:text-violet-300 font-bold flex items-center gap-0.5"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              إضافة
+            </button>
+          </div>
+          <select
+            value={activePlaylistId || ''}
+            onChange={(e) => setActivePlaylist(e.target.value)}
+            className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-xs font-semibold text-white focus:outline-none focus:border-violet-500"
+          >
+            {playlists.map((p) => (
+              <option key={p.id} value={p.id} className="bg-[#0b0d15]">
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Navigation */}
+        <nav className="flex-1 space-y-1 overflow-y-auto">
+          {NAV_ITEMS.map((item) => {
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setActiveTab(item.id)}
+                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-bold transition ${
+                  active
+                    ? 'bg-gradient-to-r from-violet-600 to-fuchsia-600 text-white shadow-lg shadow-violet-600/25'
+                    : 'text-slate-300 hover:bg-white/5 hover:text-white'
+                }`}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Cast Shortcut */}
+        <button
+          onClick={() => setCastModalOpen(true)}
+          className="w-full py-2.5 px-3.5 rounded-xl bg-white/5 hover:bg-violet-600/20 border border-white/10 hover:border-violet-500/40 text-xs font-bold text-violet-200 flex items-center justify-center gap-2 transition"
+        >
+          <Cast className="w-4 h-4 text-violet-400" />
+          إرسال للتليفزيون (Cast)
+        </button>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex-1 flex flex-col min-w-0 min-h-0">
+        {/* Top Bar */}
+        <header className="h-14 shrink-0 border-b border-white/10 bg-[#0b0d15]/80 backdrop-blur-md px-3 sm:px-5 flex items-center justify-between gap-3">
+          {/* Mobile Brand */}
+          <div className="flex md:hidden items-center gap-2 shrink-0">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-violet-600 to-fuchsia-600 flex items-center justify-center">
+              <Sparkles className="w-4 h-4 text-white" />
+            </div>
+            <span className="font-black text-sm text-white">Basha IPTV</span>
+          </div>
+
+          {/* Global Arabic-Normalized Search */}
+          <div className="flex-1 max-w-md relative">
+            <Search className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 right-3.5 pointer-events-none" />
+            <input
+              type="text"
+              value={globalSearch}
+              onChange={(e) => setGlobalSearch(e.target.value)}
+              placeholder="ابحث عن قناة، فيلم، أو مسلسل..."
+              className="w-full pr-10 pl-3.5 py-2 rounded-xl bg-white/5 border border-white/10 text-xs sm:text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-500 transition"
+            />
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={() => setQrModalOpen(true)}
+              title="نقل اشتراك بـ QR Code"
+              className="p-2 sm:px-3 sm:py-2 rounded-xl bg-white/5 hover:bg-white/15 border border-white/10 text-slate-200 text-xs font-bold flex items-center gap-1.5 transition"
+            >
+              <QrCode className="w-4 h-4 text-violet-300" />
+              <span className="hidden lg:inline">QR</span>
+            </button>
+
+            <button
+              onClick={() => setCastModalOpen(true)}
+              title="إرسال للتليفزيون (Cast)"
+              className="p-2 sm:px-3 sm:py-2 rounded-xl bg-violet-600/20 hover:bg-violet-600/35 border border-violet-500/30 text-violet-200 text-xs font-bold flex items-center gap-1.5 transition"
+            >
+              <Cast className="w-4 h-4" />
+              <span className="hidden sm:inline">Cast</span>
+            </button>
+
+            <button
+              onClick={() => setAddPlaylistModalOpen(true)}
+              title="إضافة اشتراك"
+              className="p-2 sm:px-3 sm:py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold flex items-center gap-1.5 transition"
+            >
+              <Plus className="w-4 h-4" />
+              <span className="hidden sm:inline">اشتراك جديد</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Active View */}
+        <main className="flex-1 min-h-0 overflow-hidden">
+          {activeTab === 'live' && <LiveTvView />}
+          {activeTab === 'favorites' && <LiveTvView favoritesOnly />}
+          {activeTab === 'movies' && <VodGridView kind="movie" />}
+          {activeTab === 'series' && <VodGridView kind="series" />}
+          {activeTab === 'multiview' && <MultiViewScreen />}
+          {activeTab === 'epg' && <EpgGuideView />}
+          {activeTab === 'playlists' && <PlaylistsView />}
+          {activeTab === 'settings' && <SettingsView />}
+        </main>
+
+        {/* Mobile Bottom Navigation Bar */}
+        <nav className="md:hidden h-16 shrink-0 bg-[#0b0d15] border-t border-white/10 grid grid-cols-5 px-1">
+          {NAV_ITEMS.slice(0, 4)
+            .concat(NAV_ITEMS[7])
+            .map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setActiveTab(item.id)}
+                  className={`flex flex-col items-center justify-center gap-1 text-[10px] font-bold ${
+                    active ? 'text-violet-400' : 'text-slate-400'
+                  }`}
+                >
+                  {item.icon}
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+        </nav>
+      </div>
+
+      {/* Fullscreen Pro Video Player Modal */}
+      {playerOpen && activeChannel && (
+        <div className="fixed inset-0 z-40 bg-black">
+          <VideoPlayer
+            channel={activeChannel}
+            onClose={closePlayer}
+            channelList={zapperList}
+            onSelectChannel={(ch) => playChannel(ch, true)}
+            onVideoRef={setActiveVideoEl}
+          />
+        </div>
+      )}
+
+      {/* Modals */}
+      <CastModal activeVideoEl={activeVideoEl} />
+      <AddPlaylistModal />
+      <ParentalPinModal />
+      <QrTransferModal />
+
+      {/* Toast Notification */}
+      {toastMessage && (
+        <div className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-2xl bg-violet-600 text-white text-xs sm:text-sm font-bold shadow-2xl shadow-violet-600/40 animate-bounce">
+          {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+}
