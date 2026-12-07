@@ -25,9 +25,11 @@ import {
   AlertTriangle,
   Loader2,
   Sparkles,
+  Check,
 } from 'lucide-react';
 import type { AspectRatioMode, ChannelItem } from '../types/iptv';
 import { useAppStore } from '../store/useAppStore';
+import { db } from '../db/database';
 import { isCapacitorNative, resolveStreamUrl } from '../services/streamProxy';
 import { loadSubtitleFileAsVttUrl } from '../services/subtitleUtils';
 
@@ -54,16 +56,9 @@ interface AudioTrackItem {
   name: string;
 }
 
-const ASPECT_MODES: AspectRatioMode[] = ['contain', 'cover', 'fill', '16:9', '4:3'];
+type PictureMode = 'normal' | 'cinema' | 'vivid';
 
-const QUALITY_TIERS: Array<{ id: string; label: string; maxHeight: number }> = [
-  { id: 'auto', label: 'Auto (أعلى جودة 4K)', maxHeight: 9999 },
-  { id: '2160', label: '4K UHD (2160p)', maxHeight: 2160 },
-  { id: '1440', label: '2K QHD (1440p)', maxHeight: 1440 },
-  { id: '1080', label: 'Full HD (1080p)', maxHeight: 1080 },
-  { id: '720', label: 'HD (720p)', maxHeight: 720 },
-  { id: '480', label: 'SD (480p)', maxHeight: 480 },
-];
+const ASPECT_MODES: AspectRatioMode[] = ['contain', 'cover', 'fill', '16:9', '4:3'];
 
 function getResolutionBadge(height: number): string | null {
   if (height >= 2000) return '4K UHD';
@@ -72,6 +67,24 @@ function getResolutionBadge(height: number): string | null {
   if (height >= 700) return '720p HD';
   if (height >= 400) return '480p SD';
   return null;
+}
+
+/**
+ * Strips quality tags (4K, UHD, FHD, HD, SD, LOW, HEVC, H265, VIP, RAW)
+ * to find sibling quality versions of the same channel in the user's IPTV playlist.
+ */
+function stripQualityTags(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/\b(4k|uhd|fhd|full\s*hd|hd|sd|low|hevc|h\.?265|h\.?264|raw|vip|60fps|50fps|hdr|hq)\b/gi, '')
+    .replace(/[\[\]()|•\-_:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractQualityTag(name: string): string {
+  const m = name.match(/\b(4K|UHD|FHD|Full\s*HD|HD|SD|LOW|HEVC|H265|RAW)\b/i);
+  return m ? m[1].toUpperCase() : 'STD';
 }
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
@@ -112,10 +125,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [showZapper, setShowZapper] = useState(false);
   const [showStats, setShowStats] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
+  const [pictureMode, setPictureMode] = useState<PictureMode>('normal');
 
   const [qualities, setQualities] = useState<QualityLevel[]>([]);
-  const [currentQuality, setCurrentQuality] = useState(-1);
-  const [selectedTier, setSelectedTier] = useState<string>('auto');
+  const [currentQuality, setCurrentQuality] = useState(-1); // -1 = Auto
+  const [siblingVariants, setSiblingVariants] = useState<ChannelItem[]>([]);
   const [audioTracks, setAudioTracks] = useState<AudioTrackItem[]>([]);
   const [currentAudio, setCurrentAudio] = useState(0);
   const [externalSubUrl, setExternalSubUrl] = useState<string | null>(null);
@@ -130,6 +144,36 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   });
 
   const isFav = favoriteIds.has(channel.id);
+
+  // Discover real sibling quality channels in the user's playlist (e.g., 4K / FHD / HD / SD)
+  useEffect(() => {
+    if (compact || !channel.playlistId) return;
+    const baseName = stripQualityTags(channel.name);
+    if (!baseName || baseName.length < 3) {
+      setSiblingVariants([]);
+      return;
+    }
+
+    let cancelled = false;
+    db.channels
+      .where('[playlistId+kind]')
+      .equals([channel.playlistId, channel.kind])
+      .toArray()
+      .then((all) => {
+        if (cancelled) return;
+        const matches = all.filter((item) => stripQualityTags(item.name) === baseName);
+        if (matches.length > 1) {
+          setSiblingVariants(matches.slice(0, 8));
+        } else {
+          setSiblingVariants([]);
+        }
+      })
+      .catch(() => setSiblingVariants([]));
+
+    return () => {
+      cancelled = true;
+    };
+  }, [channel.id, channel.name, channel.playlistId, channel.kind, compact]);
 
   useEffect(() => {
     onVideoRef?.(videoRef.current);
@@ -186,6 +230,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
     };
   }, [compact]);
+
+  const handleClosePlayer = async () => {
+    // Always exit OS fullscreen cleanly when closing the video player so window buttons are visible!
+    if (window.bashaDesktop?.setFullscreen) {
+      await window.bashaDesktop.setFullscreen(false);
+    } else if (document.fullscreenElement) {
+      await document.exitFullscreen?.().catch(() => {});
+    }
+    onClose?.();
+  };
 
   const toggleOrientation = async () => {
     const ori = screen.orientation as ScreenOrientation & {
@@ -244,7 +298,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setBuffering(true);
     setQualities([]);
     setCurrentQuality(-1);
-    setSelectedTier('auto');
     setAudioTracks([]);
 
     const resolvedUrl = resolveStreamUrl(
@@ -263,7 +316,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         (channel.kind === 'live' && !lowerRaw.endsWith('.ts')));
     const isMpegTs = lowerRaw.endsWith('.ts') && mpegts.isSupported();
 
-    // Direct VOD files or non-m3u8 VOD on Android -> native hardware player (zero CORS hangs!)
     if (
       isDirectVodFile ||
       (onAndroidNative && channel.kind !== 'live' && !lowerRaw.includes('.m3u8'))
@@ -272,7 +324,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       return () => cleanupEngines();
     }
 
-    // On Android native, prefer native HLS if supported (bypasses WebView XHR CORS completely!)
     const canNativeHls = Boolean(video.canPlayType('application/vnd.apple.mpegurl'));
     if (onAndroidNative && isHls && canNativeHls) {
       playNativeDirect(video, resolvedUrl, 'Android Native HLS');
@@ -280,12 +331,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
 
     if (isHls && Hls.isSupported()) {
-      setStats((s) => ({ ...s, engine: 'HLS.js (Pro 4K ABR)' }));
+      setStats((s) => ({ ...s, engine: 'HLS.js (Pro ABR)' }));
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: settings.lowLatencyMode,
         startLevel: -1,
-        abrEwmaDefaultEstimate: 20_000_000, // Start at highest crisp 1080p/4K quality
+        abrEwmaDefaultEstimate: 20_000_000,
         capLevelToPlayerSize: false,
         backBufferLength: 30,
         maxBufferLength: 45,
@@ -305,19 +356,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             height: lvl.height || 0,
             label:
               lvl.height >= 2000
-                ? '4K (2160p)'
-                : lvl.height
-                  ? `${lvl.height}p`
-                  : `${Math.round(lvl.bitrate / 1000)}k`,
+                ? '4K UHD (2160p)'
+                : lvl.height >= 1400
+                  ? '2K (1440p)'
+                  : lvl.height
+                    ? `${lvl.height}p`
+                    : `${Math.round(lvl.bitrate / 1000)} kbps`,
             bitrate: lvl.bitrate,
           }))
           .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
 
         setQualities(levels);
-        if (levels.length > 0) {
-          hls.currentLevel = -1;
-          hls.autoLevelCapping = -1;
-        }
         video.play().catch(() => setPlaying(false));
       });
 
@@ -397,36 +446,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     playNativeDirect,
   ]);
 
-  const applyQualityTier = (tierId: string, maxHeight: number) => {
-    setSelectedTier(tierId);
-    const hls = hlsRef.current;
-    if (!hls || qualities.length === 0) {
-      showToast(
-        tierId === 'auto'
-          ? 'الجودة: تلقائي (أعلى دقة متاحة من المصدر)'
-          : `تم ضبط أقصى جودة مفضلة: ${maxHeight}p (حسب توفرها في المصدر)`
-      );
-      return;
-    }
-
-    if (tierId === 'auto') {
-      hls.currentLevel = -1;
-      hls.autoLevelCapping = -1;
-      setCurrentQuality(-1);
-      showToast('الجودة: تلقائي (أعلى جودة حتى 4K)');
-      return;
-    }
-
-    const matching =
-      qualities.find((q) => q.height > 0 && q.height <= maxHeight) ||
-      qualities[qualities.length - 1];
-    if (matching) {
-      hls.currentLevel = matching.index;
-      setCurrentQuality(matching.index);
-      showToast(`تم التحويل إلى جودة ${matching.label}`);
-    }
-  };
-
   useEffect(() => {
     const interval = window.setInterval(() => {
       const video = videoRef.current;
@@ -481,6 +500,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           break;
         case 'f':
         case 'F':
+        case 'F11':
           e.preventDefault();
           void toggleFullscreen();
           break;
@@ -505,13 +525,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         case 'Escape':
           if (showZapper) setShowZapper(false);
           else if (showSettingsMenu) setShowSettingsMenu(false);
-          else onClose?.();
+          else void handleClosePlayer();
           break;
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [compact, channel.kind, showZapper, showSettingsMenu, onClose, bumpControls]);
+  }, [compact, channel.kind, showZapper, showSettingsMenu, bumpControls]);
 
   const togglePlay = () => {
     const video = videoRef.current;
@@ -594,6 +614,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         ? 'object-fill'
         : 'object-contain';
 
+  const pictureFilterStyle: React.CSSProperties =
+    pictureMode === 'vivid'
+      ? { filter: 'contrast(1.14) saturate(1.22) brightness(1.04)' }
+      : pictureMode === 'cinema'
+        ? { filter: 'contrast(1.08) saturate(1.06) brightness(0.97)' }
+        : {};
+
   const formatTime = (sec: number) => {
     if (!Number.isFinite(sec) || sec <= 0) return '00:00';
     const h = Math.floor(sec / 3600);
@@ -615,6 +642,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     >
       <video
         ref={videoRef}
+        style={pictureFilterStyle}
         className={`w-full h-full ${videoObjectFitClass} transition-all`}
         playsInline
         autoPlay
@@ -679,7 +707,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         <div className="absolute top-16 left-4 z-20 rounded-xl bg-black/75 border border-white/10 px-3.5 py-2.5 text-xs font-mono text-emerald-300 space-y-1 backdrop-blur-md">
           <div>ENGINE: {stats.engine}</div>
           <div>RES: {stats.resolution}</div>
-          <div>BITRATE: {stats.bitrateKbps ? `${stats.bitrateKbps} kbps` : 'Auto'}</div>
+          <div>BITRATE: {stats.bitrateKbps ? `${stats.bitrateKbps} kbps` : 'Source'}</div>
           <div>BUFFER: {stats.bufferSec}s</div>
           <div>DROPPED: {stats.droppedFrames}</div>
         </div>
@@ -771,7 +799,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
               {onClose && (
                 <button
-                  onClick={onClose}
+                  onClick={() => void handleClosePlayer()}
                   title="إغلاق المشغل"
                   className="p-2 rounded-xl bg-white/10 hover:bg-rose-500/80 text-white transition"
                 >
@@ -931,7 +959,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
                 <button
                   onClick={() => setShowSettingsMenu((m) => !m)}
-                  title="الجودة (480p - 4K) والصوت"
+                  title="الجودة الحقيقية وتحسين الصورة"
                   className="px-2.5 py-2 rounded-xl bg-violet-600/80 hover:bg-violet-500 text-white text-xs font-bold flex items-center gap-1"
                 >
                   <Settings2 className="w-4 h-4" />
@@ -950,65 +978,140 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   )}
                 </button>
 
+                {/* HONEST, REAL Quality + Sibling Channel Switcher + Picture Enhancer */}
                 {showSettingsMenu && (
-                  <div className="absolute bottom-12 left-0 w-64 rounded-2xl glass-panel p-3.5 shadow-2xl z-30 space-y-3 text-xs">
-                    <div>
-                      <div className="text-slate-300 font-bold mb-2 flex items-center justify-between">
-                        <span>اختيار الجودة (480p – 4K)</span>
-                        {stats.resolution !== '—' && (
-                          <span className="text-[10px] font-mono text-emerald-300">
-                            {stats.resolution}
-                          </span>
-                        )}
-                      </div>
-                      <div className="space-y-1">
-                        {QUALITY_TIERS.map((tier) => (
+                  <div className="absolute bottom-12 left-0 w-72 rounded-2xl glass-panel p-3.5 shadow-2xl z-30 space-y-3 text-xs">
+                    {/* Actual Stream Resolution Info */}
+                    <div className="flex items-center justify-between pb-2 border-b border-white/10">
+                      <span className="font-bold text-white">دقة البث الحالية</span>
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 font-mono text-[11px]">
+                        {stats.resolution !== '—' ? stats.resolution : 'جاري القراءة...'}
+                      </span>
+                    </div>
+
+                    {/* Case A: Multi-bitrate Adaptive HLS Stream */}
+                    {qualities.length > 1 && (
+                      <div>
+                        <div className="text-[11px] text-slate-300 font-bold mb-1.5">
+                          جودات البث الحقيقية (Adaptive HLS):
+                        </div>
+                        <div className="space-y-1">
                           <button
-                            key={tier.id}
-                            onClick={() => applyQualityTier(tier.id, tier.maxHeight)}
-                            className={`w-full text-start px-3 py-1.5 rounded-lg flex items-center justify-between transition ${
-                              selectedTier === tier.id
+                            onClick={() => {
+                              if (hlsRef.current) {
+                                hlsRef.current.currentLevel = -1;
+                                hlsRef.current.nextLevel = -1;
+                              }
+                              setCurrentQuality(-1);
+                              showToast('تم تفعيل الجودة التلقائية (Auto)');
+                            }}
+                            className={`w-full text-start px-3 py-1.5 rounded-lg flex items-center justify-between ${
+                              currentQuality === -1
                                 ? 'bg-violet-600 text-white font-bold'
                                 : 'bg-white/5 hover:bg-white/15 text-slate-200'
                             }`}
                           >
-                            <span>{tier.label}</span>
-                            {tier.id === '2160' && (
-                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/30 text-amber-300 font-extrabold">
-                                UHD
+                            <span>Auto (تلقائي حسب سرعتك)</span>
+                            {currentQuality === -1 && <Check className="w-3.5 h-3.5" />}
+                          </button>
+                          {qualities.map((q) => (
+                            <button
+                              key={q.index}
+                              onClick={() => {
+                                if (hlsRef.current) {
+                                  hlsRef.current.currentLevel = q.index;
+                                  hlsRef.current.nextLevel = q.index;
+                                }
+                                setCurrentQuality(q.index);
+                                showToast(`تم التحويل الفوري إلى ${q.label}`);
+                              }}
+                              className={`w-full text-start px-3 py-1.5 rounded-lg flex items-center justify-between ${
+                                currentQuality === q.index
+                                  ? 'bg-violet-600 text-white font-bold'
+                                  : 'bg-white/5 hover:bg-white/15 text-slate-200'
+                              }`}
+                            >
+                              <span>{q.label}</span>
+                              <span className="text-[10px] opacity-75 font-mono">
+                                {Math.round(q.bitrate / 1000)}k
                               </span>
-                            )}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Case B: Real Sibling Quality Channels from User's IPTV Server (4K / FHD / HD / SD) */}
+                    {siblingVariants.length > 1 && (
+                      <div>
+                        <div className="text-[11px] text-amber-300 font-bold mb-1.5">
+                          نسخ أخرى لنفس القناة من اشتراكك:
+                        </div>
+                        <div className="space-y-1 max-h-36 overflow-y-auto">
+                          {siblingVariants.map((variant) => {
+                            const isCurrent = variant.id === channel.id;
+                            const tag = extractQualityTag(variant.name);
+                            return (
+                              <button
+                                key={variant.id}
+                                onClick={() => {
+                                  onSelectChannel?.(variant);
+                                  setShowSettingsMenu(false);
+                                  showToast(`تم التحويل إلى ${variant.name}`);
+                                }}
+                                className={`w-full text-start px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 ${
+                                  isCurrent
+                                    ? 'bg-violet-600 text-white font-bold'
+                                    : 'bg-white/5 hover:bg-white/15 text-slate-200'
+                                }`}
+                              >
+                                <span className="truncate">{variant.name}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-black/30 text-[10px] font-bold shrink-0">
+                                  {tag}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Case C: Honest notice when IPTV server sends only 1 fixed quality */}
+                    {qualities.length <= 1 && siblingVariants.length <= 1 && (
+                      <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200 leading-relaxed">
+                        سيرفر الـ IPTV يبث هذه القناة بجودة ثابتة واحدة ({stats.resolution}). لتغيير الدقة اختر قناة أخرى بدقة 4K/FHD من اشتراكك أو استخدم تحسين الصورة بالأسفل.
+                      </div>
+                    )}
+
+                    {/* Real Picture Enhancer (Visible sharpness/contrast boost) */}
+                    <div className="pt-2 border-t border-white/10">
+                      <div className="text-[11px] text-slate-300 font-bold mb-1.5">
+                        تحسين الصورة والألوان:
+                      </div>
+                      <div className="grid grid-cols-3 gap-1">
+                        {(
+                          [
+                            ['normal', 'طبيعي'],
+                            ['cinema', 'سينمائي'],
+                            ['vivid', 'حدة فائقة'],
+                          ] as Array<[PictureMode, string]>
+                        ).map(([m, label]) => (
+                          <button
+                            key={m}
+                            onClick={() => {
+                              setPictureMode(m);
+                              showToast(`وضع الصورة: ${label}`);
+                            }}
+                            className={`py-1.5 rounded-lg text-[11px] font-bold transition ${
+                              pictureMode === m
+                                ? 'bg-violet-600 text-white'
+                                : 'bg-white/5 hover:bg-white/15 text-slate-300'
+                            }`}
+                          >
+                            {label}
                           </button>
                         ))}
                       </div>
-
-                      {qualities.length > 0 && (
-                        <div className="mt-2 pt-2 border-t border-white/10">
-                          <div className="text-[10px] text-slate-400 mb-1">
-                            جودات البث المتاحة مباشرة:
-                          </div>
-                          <div className="flex flex-wrap gap-1">
-                            {qualities.map((q) => (
-                              <button
-                                key={q.index}
-                                onClick={() => {
-                                  if (hlsRef.current) hlsRef.current.currentLevel = q.index;
-                                  setCurrentQuality(q.index);
-                                  setSelectedTier('custom');
-                                  showToast(`تم اختيار جودة ${q.label}`);
-                                }}
-                                className={`px-2 py-1 rounded-md text-[11px] ${
-                                  currentQuality === q.index
-                                    ? 'bg-emerald-600 text-white font-bold'
-                                    : 'bg-white/10 text-slate-200 hover:bg-white/20'
-                                }`}
-                              >
-                                {q.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
                     </div>
 
                     {audioTracks.length > 0 && (

@@ -250,6 +250,19 @@ ipcMain.handle('basha:set-always-on-top', (_e, flag) => {
   return Boolean(flag);
 });
 
+ipcMain.handle('basha:set-fullscreen', (_e, flag) => {
+  if (!mainWindow) return false;
+  mainWindow.setFullScreen(Boolean(flag));
+  return Boolean(flag);
+});
+
+ipcMain.handle('basha:minimize-window', () => {
+  if (mainWindow) mainWindow.minimize();
+});
+
+ipcMain.handle('basha:close-window', () => {
+  if (mainWindow) mainWindow.close();
+});
 ipcMain.handle('basha:discover-tvs', async () => {
   return await discoverDlnaDevices(2600);
 });

@@ -148,6 +148,9 @@ declare global {
         platform: string;
       }>;
       toggleFullscreen: () => Promise<boolean>;
+      setFullscreen?: (flag: boolean) => Promise<boolean>;
+      minimizeWindow?: () => Promise<void>;
+      closeWindow?: () => Promise<void>;
       setAlwaysOnTop: (flag: boolean) => Promise<boolean>;
       discoverTvs?: () => Promise<DlnaDevice[]>;
       castToDlna?: (payload: { controlUrl: string; url: string; title: string }) => Promise<{ ok: boolean }>;
