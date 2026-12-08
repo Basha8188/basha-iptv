@@ -412,52 +412,54 @@ public class NativePlayerActivity extends AppCompatActivity {
     }
 
     private void showCastDialog() {
-        Toast.makeText(this, "جاري البحث عن الشاشات الذكية على نفس الواي فاي...", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "جاري البحث عن الشاشات على نفس الواي فاي...", Toast.LENGTH_SHORT).show();
 
         castExecutor.execute(() -> {
-            List<AndroidCastManager.TvDevice> devices = AndroidCastManager.discoverTvs(getApplicationContext());
+            List<AndroidCastManager.TvDevice> devices = AndroidCastManager.discoverAllTvs(getApplicationContext());
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
 
+                if (devices.isEmpty()) {
+                    new AlertDialog.Builder(this)
+                        .setTitle("لم يتم العثور على شاشات على الواي فاي")
+                        .setMessage("تأكد أن الشاشة الذكية (Android TV / Google TV / Samsung / LG) والموبايل متصلين بنفس شبكة الواي فاي، ثم اضغط إعادة البحث.")
+                        .setPositiveButton("إعادة البحث", (d, w) -> showCastDialog())
+                        .setNegativeButton("إغلاق", null)
+                        .show();
+                    return;
+                }
+
                 List<String> labels = new ArrayList<>();
                 for (AndroidCastManager.TvDevice dev : devices) {
-                    labels.add("📺 " + dev.name + " (" + dev.host + ")");
+                    String badge = "cast".equals(dev.type) ? "Cast" : "DLNA";
+                    labels.add("📺 " + dev.name + "  [" + badge + "]");
                 }
-                labels.add("📡 بث الشاشة (Smart View / Chromecast)");
-                labels.add("🔗 فتح في تطبيق بث خارجي (Web Video Caster / VLC)");
-
-                String title = devices.isEmpty()
-                    ? "إرسال للتليفزيون (لم يتم العثور على DLNA تلقائياً)"
-                    : "اختر الشاشة للبث المباشر (" + devices.size() + ")";
+                labels.add("⏹ إيقاف البث على الشاشة");
 
                 new AlertDialog.Builder(this)
-                    .setTitle(title)
+                    .setTitle("اختر الشاشة للبث المباشر (" + devices.size() + ")")
                     .setItems(labels.toArray(new String[0]), (dialog, which) -> {
                         if (which < devices.size()) {
                             AndroidCastManager.TvDevice chosen = devices.get(which);
-                            Toast.makeText(this, "جاري إرسال البث إلى " + chosen.name + "...", Toast.LENGTH_SHORT).show();
-                            castExecutor.execute(() -> {
-                                try {
-                                    AndroidCastManager.castToDlna(chosen.controlUrl, currentUrl, currentTitle);
-                                    runOnUiThread(() -> Toast.makeText(
-                                        NativePlayerActivity.this,
-                                        "تم إرسال \"" + currentTitle + "\" إلى " + chosen.name + " بنجاح!",
-                                        Toast.LENGTH_LONG
-                                    ).show());
-                                } catch (Exception err) {
-                                    runOnUiThread(() -> Toast.makeText(
-                                        NativePlayerActivity.this,
-                                        "تعذر الإرسال: " + err.getMessage(),
-                                        Toast.LENGTH_LONG
-                                    ).show());
-                                }
-                            });
-                        } else if (which == devices.size()) {
-                            AndroidCastManager.openSystemCastSettings(this);
+                            Toast.makeText(this, "جاري الإرسال إلى " + chosen.name + "...", Toast.LENGTH_SHORT).show();
+                            castExecutor.execute(() -> AndroidCastManager.castToDevice(
+                                getApplicationContext(),
+                                chosen.type,
+                                chosen.controlUrl,
+                                currentUrl,
+                                currentTitle,
+                                (ok, msg) -> runOnUiThread(() -> Toast.makeText(
+                                    NativePlayerActivity.this,
+                                    ok ? msg : ("تعذر الإرسال: " + msg),
+                                    Toast.LENGTH_LONG
+                                ).show())
+                            ));
                         } else {
-                            AndroidCastManager.openExternalCastApp(this, currentUrl, currentTitle);
+                            AndroidCastManager.disconnectCast(getApplicationContext());
+                            Toast.makeText(this, "تم إيقاف البث على الشاشة", Toast.LENGTH_SHORT).show();
                         }
                     })
+                    .setNeutralButton("إعادة البحث", (d, w) -> showCastDialog())
                     .setNegativeButton("إلغاء", null)
                     .show();
             });

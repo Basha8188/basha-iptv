@@ -116,7 +116,7 @@ export interface DlnaDevice {
   manufacturer: string;
   host: string;
   controlUrl: string;
-  type: 'dlna';
+  type: 'dlna' | 'cast';
 }
 
 export interface CastPayload {
@@ -142,14 +142,14 @@ declare global {
       openNativePlayer: (url: string, title: string, userAgent: string) => void;
       setLandscape: (landscape: boolean) => void;
       discoverTvsAsync?: (callbackName: string) => void;
-      castToDlnaAsync?: (
-        controlUrl: string,
+      castToDeviceAsync?: (
+        type: 'cast' | 'dlna',
+        targetIdOrControlUrl: string,
         streamUrl: string,
         title: string,
         callbackName: string
       ) => void;
-      openSystemCastSettings?: () => void;
-      openExternalCastApp?: (url: string, title: string) => void;
+      disconnectCast?: () => void;
     };
     bashaDesktop?: {
       isElectron: boolean;

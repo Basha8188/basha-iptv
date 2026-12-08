@@ -2,11 +2,15 @@ package com.bashasoftware.iptv;
 
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.graphics.Color;
 import android.os.Bundle;
+import android.view.View;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
@@ -27,12 +31,38 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         LocalIptvProxy.start();
+
+        // Fix Android 15 (targetSdk 35) edge-to-edge overlap with status bar & navigation bar
+        int bgDark = Color.parseColor("#07080d");
+        getWindow().setStatusBarColor(bgDark);
+        getWindow().setNavigationBarColor(bgDark);
+        WindowInsetsControllerCompat insetsController =
+            WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        if (insetsController != null) {
+            insetsController.setAppearanceLightStatusBars(false);
+            insetsController.setAppearanceLightNavigationBars(false);
+        }
+
+        View contentView = findViewById(android.R.id.content);
+        if (contentView != null) {
+            contentView.setBackgroundColor(bgDark);
+            ViewCompat.setOnApplyWindowInsetsListener(contentView, (v, windowInsets) -> {
+                Insets bars = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                );
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return WindowInsetsCompat.CONSUMED;
+            });
+            ViewCompat.requestApplyInsets(contentView);
+        }
     }
 
     @Override
     public void onStart() {
         super.onStart();
         LocalIptvProxy.start();
+        AndroidCastManager.startGoogleCastDiscovery(this);
+
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
             WebSettings settings = webView.getSettings();
@@ -106,37 +136,40 @@ public class MainActivity extends BridgeActivity {
         public void discoverTvsAsync(String callbackName) {
             castExecutor.execute(() -> {
                 List<AndroidCastManager.TvDevice> devices =
-                    AndroidCastManager.discoverTvs(getApplicationContext());
+                    AndroidCastManager.discoverAllTvs(getApplicationContext());
                 String json = AndroidCastManager.toJson(devices);
                 invokeJsCallback(callbackName, json);
             });
         }
 
         @JavascriptInterface
-        public void castToDlnaAsync(String controlUrl, String streamUrl, String title, String callbackName) {
-            castExecutor.execute(() -> {
-                JSONObject result = new JSONObject();
-                try {
-                    AndroidCastManager.castToDlna(controlUrl, streamUrl, title);
-                    result.put("ok", true);
-                } catch (Exception e) {
+        public void castToDeviceAsync(
+            String type,
+            String targetIdOrControlUrl,
+            String streamUrl,
+            String title,
+            String callbackName
+        ) {
+            castExecutor.execute(() -> AndroidCastManager.castToDevice(
+                getApplicationContext(),
+                type,
+                targetIdOrControlUrl,
+                streamUrl,
+                title,
+                (ok, message) -> {
+                    JSONObject result = new JSONObject();
                     try {
-                        result.put("ok", false);
-                        result.put("error", e.getMessage() != null ? e.getMessage() : "خطأ في الاتصال بالشاشة");
+                        result.put("ok", ok);
+                        result.put("message", message);
                     } catch (Exception ignored) {}
+                    invokeJsCallback(callbackName, result.toString());
                 }
-                invokeJsCallback(callbackName, result.toString());
-            });
+            ));
         }
 
         @JavascriptInterface
-        public void openSystemCastSettings() {
-            runOnUiThread(() -> AndroidCastManager.openSystemCastSettings(MainActivity.this));
-        }
-
-        @JavascriptInterface
-        public void openExternalCastApp(String url, String title) {
-            runOnUiThread(() -> AndroidCastManager.openExternalCastApp(MainActivity.this, url, title));
+        public void disconnectCast() {
+            AndroidCastManager.disconnectCast(getApplicationContext());
         }
     }
 }

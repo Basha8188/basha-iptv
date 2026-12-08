@@ -11,6 +11,7 @@ import {
   Search,
   Loader2,
   ExternalLink,
+  Square,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import type { DlnaDevice } from '../types/iptv';
@@ -37,7 +38,7 @@ function discoverAndroidTvs(): Promise<DlnaDevice[]> {
     const timer = window.setTimeout(() => {
       delete win[cbName];
       resolve([]);
-    }, 6000);
+    }, 6500);
 
     win[cbName] = (devices: DlnaDevice[]) => {
       window.clearTimeout(timer);
@@ -55,36 +56,40 @@ function discoverAndroidTvs(): Promise<DlnaDevice[]> {
   });
 }
 
-function castAndroidDlna(
-  controlUrl: string,
+function castAndroidDevice(
+  type: 'cast' | 'dlna',
+  targetIdOrControlUrl: string,
   url: string,
   title: string
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; message: string }> {
   return new Promise((resolve) => {
     const bridge = window.BashaAndroid;
-    if (!bridge?.castToDlnaAsync) {
-      resolve({ ok: false, error: 'البث عبر DLNA غير متاح' });
+    if (!bridge?.castToDeviceAsync) {
+      resolve({ ok: false, message: 'البث غير متاح حالياً' });
       return;
     }
     const cbName = `__bashaCastCb_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
     const win = window as unknown as Record<string, unknown>;
     const timer = window.setTimeout(() => {
       delete win[cbName];
-      resolve({ ok: false, error: 'انتهت مهلة الاتصال بالشاشة' });
-    }, 8000);
+      resolve({ ok: false, message: 'انتهت مهلة الاتصال بالشاشة' });
+    }, 13000);
 
-    win[cbName] = (res: { ok?: boolean; error?: string }) => {
+    win[cbName] = (res: { ok?: boolean; message?: string }) => {
       window.clearTimeout(timer);
       delete win[cbName];
-      resolve({ ok: Boolean(res?.ok), error: res?.error });
+      resolve({
+        ok: Boolean(res?.ok),
+        message: res?.message || (res?.ok ? 'تم البث بنجاح!' : 'تعذر الإرسال للشاشة'),
+      });
     };
 
     try {
-      bridge.castToDlnaAsync(controlUrl, url, title, cbName);
+      bridge.castToDeviceAsync(type, targetIdOrControlUrl, url, title, cbName);
     } catch (e) {
       window.clearTimeout(timer);
       delete win[cbName];
-      resolve({ ok: false, error: e instanceof Error ? e.message : 'خطأ غير متوقع' });
+      resolve({ ok: false, message: e instanceof Error ? e.message : 'خطأ غير متوقع' });
     }
   });
 }
@@ -103,6 +108,7 @@ export const CastModal: React.FC<CastModalProps> = ({ activeVideoEl }) => {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [scanningTvs, setScanningTvs] = useState(false);
+  const [castingToId, setCastingToId] = useState<string | null>(null);
   const [dlnaDevices, setDlnaDevices] = useState<DlnaDevice[]>([]);
   const [localInfo, setLocalInfo] = useState<{
     ip: string;
@@ -112,25 +118,28 @@ export const CastModal: React.FC<CastModalProps> = ({ activeVideoEl }) => {
 
   const isElectron = Boolean(window.bashaDesktop?.isElectron);
   const isAndroidNative = Boolean(window.BashaAndroid?.discoverTvsAsync);
-  const canDiscoverDlna = isElectron || isAndroidNative;
+  const canDiscoverTvs = isElectron || isAndroidNative;
 
   const scanSmartTvs = async () => {
-    if (!canDiscoverDlna) return;
+    if (!canDiscoverTvs) return;
     setScanningTvs(true);
-    setStatusMsg('جاري البحث عن الشاشات الذكية (Samsung / LG / Android TV) على نفس الواي فاي...');
+    setStatusMsg(
+      isAndroidNative
+        ? 'جاري البحث عن الشاشات (Android TV / Google TV / Samsung / LG) على نفس الواي فاي...'
+        : 'جاري البحث عن الشاشات الذكية (Samsung / LG / Android TV) على نفس الواي فاي...'
+    );
     try {
-      const found = isElectron && window.bashaDesktop?.discoverTvs
-        ? await window.bashaDesktop.discoverTvs()
-        : await discoverAndroidTvs();
+      const found =
+        isElectron && window.bashaDesktop?.discoverTvs
+          ? await window.bashaDesktop.discoverTvs()
+          : await discoverAndroidTvs();
       setDlnaDevices(found);
       if (found.length === 0) {
         setStatusMsg(
-          isAndroidNative
-            ? 'لم يتم العثور على شاشة DLNA تلقائيًا — تأكد أن الشاشة والموبايل على نفس الواي فاي، أو استخدم "بث الشاشة (Smart View / Chromecast)" بالأسفل.'
-            : 'لم يتم العثور على شاشة DLNA تلقائيًا — تأكد أن الشاشة واللاب على نفس الواي فاي، أو استخدم زر "Chromecast (عبر Chrome)".'
+          'لم يتم العثور على شاشات حالياً — تأكد أن الشاشة والموبايل على نفس شبكة الواي فاي، ثم اضغط "بحث عن الشاشات".'
         );
       } else {
-        setStatusMsg(`تم العثور على ${found.length} شاشة جاهزة للبث المباشر!`);
+        setStatusMsg(`تم العثور على ${found.length} شاشة جاهزة للبث المباشر من داخل البرنامج!`);
       }
     } catch {
       setStatusMsg('تعذر مسح الشبكة حاليًا.');
@@ -151,7 +160,7 @@ export const CastModal: React.FC<CastModalProps> = ({ activeVideoEl }) => {
         });
       });
     }
-    if (canDiscoverDlna) {
+    if (canDiscoverTvs) {
       void scanSmartTvs();
     }
   }, [open]);
@@ -167,11 +176,12 @@ export const CastModal: React.FC<CastModalProps> = ({ activeVideoEl }) => {
       }
     : null;
 
-  const handleCastToDlna = async (dev: DlnaDevice) => {
+  const handleCastToDevice = async (dev: DlnaDevice) => {
     if (!payload) {
       setStatusMsg('شغّل قناة أو فيلم الأول عشان تبعته للشاشة.');
       return;
     }
+    setCastingToId(dev.id);
     setStatusMsg(`جاري إرسال "${payload.title}" إلى ${dev.name}...`);
     try {
       if (isElectron && window.bashaDesktop?.castToDlna) {
@@ -180,28 +190,30 @@ export const CastModal: React.FC<CastModalProps> = ({ activeVideoEl }) => {
           url: payload.url,
           title: payload.title,
         });
+        const msg = `تم إرسال "${payload.title}" إلى ${dev.name} بنجاح!`;
+        setStatusMsg(msg);
+        showToast(msg);
       } else if (isAndroidNative) {
-        const res = await castAndroidDlna(dev.controlUrl, payload.url, payload.title);
-        if (!res.ok) throw new Error(res.error || 'تعذر الإرسال للشاشة');
-      } else {
-        return;
+        const res = await castAndroidDevice(dev.type, dev.controlUrl, payload.url, payload.title);
+        setStatusMsg(res.message);
+        if (res.ok) showToast(res.message);
       }
-      const msg = `تم إرسال "${payload.title}" إلى ${dev.name} بنجاح!`;
-      setStatusMsg(msg);
-      showToast(msg);
     } catch (err) {
       setStatusMsg(
         `تعذر الإرسال إلى ${dev.name}: ${err instanceof Error ? err.message : 'خطأ في الشاشة'}`
       );
+    } finally {
+      setCastingToId(null);
     }
   };
 
+  const handleStopCast = () => {
+    window.BashaAndroid?.disconnectCast?.();
+    setStatusMsg('تم إيقاف البث على الشاشة.');
+    showToast('تم إيقاف البث على الشاشة');
+  };
+
   const handleChromecast = async () => {
-    if (isAndroidNative && window.BashaAndroid?.openSystemCastSettings) {
-      window.BashaAndroid.openSystemCastSettings();
-      setStatusMsg('تم فتح إعدادات البث (Smart View / Chromecast) على موبايلك — اختر شاشتك للاتصال.');
-      return;
-    }
     if (!payload) {
       setStatusMsg('شغّل قناة أو فيلم الأول عشان تبعته للتليفزيون.');
       return;
@@ -220,15 +232,6 @@ export const CastModal: React.FC<CastModalProps> = ({ activeVideoEl }) => {
   };
 
   const handleRemotePlayback = async () => {
-    if (isAndroidNative && window.BashaAndroid?.openExternalCastApp) {
-      if (!payload) {
-        setStatusMsg('شغّل قناة أو فيلم الأول عشان تبعته للتليفزيون.');
-        return;
-      }
-      window.BashaAndroid.openExternalCastApp(payload.url, payload.title);
-      setStatusMsg('اختر تطبيق البث (مثل Web Video Caster أو BubbleUPnP أو VLC) للإرسال للتليفزيون.');
-      return;
-    }
     const res = await castViaRemotePlayback(activeVideoEl);
     setStatusMsg(res.message);
     if (res.ok) showToast(res.message);
@@ -287,26 +290,37 @@ export const CastModal: React.FC<CastModalProps> = ({ activeVideoEl }) => {
           </button>
         </div>
 
-        {/* Native Smart TV / DLNA Discovery (Desktop + Android) */}
-        {canDiscoverDlna && (
+        {/* 100% In-App Smart TV Discovery (Google Cast + DLNA on Android / DLNA on Desktop) */}
+        {canDiscoverTvs && (
           <div className="p-4 rounded-2xl bg-violet-600/10 border border-violet-500/30 space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2 text-sm font-bold text-white">
                 <Tv className="w-4 h-4 text-violet-400 shrink-0" />
-                الشاشات الذكية على الشبكة (DLNA / Smart TV)
+                <span>الشاشات المتاحة على الواي فاي</span>
               </div>
-              <button
-                onClick={() => void scanSmartTvs()}
-                disabled={scanningTvs}
-                className="px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 shrink-0"
-              >
-                {scanningTvs ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Search className="w-3.5 h-3.5" />
+              <div className="flex items-center gap-1.5">
+                {isAndroidNative && (
+                  <button
+                    onClick={handleStopCast}
+                    className="px-2.5 py-1.5 rounded-xl bg-rose-600/25 hover:bg-rose-600/40 border border-rose-500/30 text-rose-200 text-xs font-bold flex items-center gap-1 shrink-0"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    إيقاف
+                  </button>
                 )}
-                بحث عن الشاشات
-              </button>
+                <button
+                  onClick={() => void scanSmartTvs()}
+                  disabled={scanningTvs}
+                  className="px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 shrink-0"
+                >
+                  {scanningTvs ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5" />
+                  )}
+                  بحث عن الشاشات
+                </button>
+              </div>
             </div>
 
             {dlnaDevices.length > 0 ? (
@@ -314,16 +328,23 @@ export const CastModal: React.FC<CastModalProps> = ({ activeVideoEl }) => {
                 {dlnaDevices.map((dev) => (
                   <button
                     key={dev.id}
-                    onClick={() => void handleCastToDlna(dev)}
-                    className="w-full flex items-center justify-between gap-2 p-2.5 rounded-xl bg-black/40 hover:bg-violet-600/30 border border-white/10 transition text-start"
+                    onClick={() => void handleCastToDevice(dev)}
+                    disabled={castingToId !== null}
+                    className="w-full flex items-center justify-between gap-2 p-2.5 rounded-xl bg-black/40 hover:bg-violet-600/30 border border-white/10 transition text-start disabled:opacity-60"
                   >
                     <div className="min-w-0">
-                      <div className="text-xs font-bold text-white truncate">{dev.name}</div>
+                      <div className="text-xs font-bold text-white truncate flex items-center gap-1.5">
+                        <span className="truncate">{dev.name}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-white/10 text-[9px] font-mono text-violet-300 shrink-0">
+                          {dev.type === 'cast' ? 'Cast' : 'DLNA'}
+                        </span>
+                      </div>
                       <div className="text-[10px] text-slate-400 truncate">
                         {dev.manufacturer} • {dev.host}
                       </div>
                     </div>
-                    <span className="px-2.5 py-1 rounded-lg bg-violet-600 text-white text-[11px] font-bold shrink-0">
+                    <span className="px-2.5 py-1 rounded-lg bg-violet-600 text-white text-[11px] font-bold shrink-0 flex items-center gap-1">
+                      {castingToId === dev.id && <Loader2 className="w-3 h-3 animate-spin" />}
                       بث الآن
                     </span>
                   </button>
@@ -332,56 +353,46 @@ export const CastModal: React.FC<CastModalProps> = ({ activeVideoEl }) => {
             ) : (
               <p className="text-[11px] text-slate-400">
                 {scanningTvs
-                  ? 'جاري مسح شبكة الواي فاي للبحث عن شاشات Samsung و LG و Android TV...'
-                  : 'اضغط "بحث عن الشاشات" لإظهار الشاشات المتصلة بنفس الواي فاي وإرسال البث مباشرة.'}
+                  ? 'جاري البحث على شبكة الواي فاي عن شاشات Android TV و Google TV و Samsung و LG...'
+                  : 'اضغط "بحث عن الشاشات" لإظهار الشاشات المتصلة بنفس الواي فاي وإرسال البث مباشرة من داخل البرنامج.'}
               </p>
             )}
           </div>
         )}
 
-        {/* Option 1: Chromecast / System Cast & External Cast */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <button
-            onClick={handleChromecast}
-            className="p-4 rounded-2xl bg-white/5 hover:bg-violet-600/20 border border-white/10 hover:border-violet-500/50 text-start transition space-y-2"
-          >
-            <div className="flex items-center justify-between">
-              <Tv className="w-6 h-6 text-violet-400" />
-              {(isElectron || isAndroidNative) && (
-                <ExternalLink className="w-4 h-4 text-slate-400" />
-              )}
-            </div>
-            <div className="font-bold text-sm text-white">
-              {isAndroidNative
-                ? 'بث الشاشة (Smart View / Chromecast)'
-                : isElectron
-                  ? 'Chromecast (عبر Chrome)'
-                  : 'Chromecast / Google TV'}
-            </div>
-            <p className="text-[11px] text-slate-400">
-              {isAndroidNative
-                ? 'يفتح قائمة البث المدمجة في الموبايل للاتصال بشاشات Chromecast و Smart View و Miracast'
-                : isElectron
+        {/* Browser / Desktop Cast Options (hidden on Android since Android uses 100% in-app native cast above) */}
+        {!isAndroidNative && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              onClick={handleChromecast}
+              className="p-4 rounded-2xl bg-white/5 hover:bg-violet-600/20 border border-white/10 hover:border-violet-500/50 text-start transition space-y-2"
+            >
+              <div className="flex items-center justify-between">
+                <Tv className="w-6 h-6 text-violet-400" />
+                {isElectron && <ExternalLink className="w-4 h-4 text-slate-400" />}
+              </div>
+              <div className="font-bold text-sm text-white">
+                {isElectron ? 'Chromecast (عبر Chrome)' : 'Chromecast / Google TV'}
+              </div>
+              <p className="text-[11px] text-slate-400">
+                {isElectron
                   ? 'يفتح نافذة Chromecast في المتصفح للبث المباشر من اللاب للشاشة'
                   : 'بث مباشر لأجهزة Android TV و Chromecast على نفس الشبكة'}
-            </p>
-          </button>
+              </p>
+            </button>
 
-          <button
-            onClick={handleRemotePlayback}
-            className="p-4 rounded-2xl bg-white/5 hover:bg-cyan-600/20 border border-white/10 hover:border-cyan-500/50 text-start transition space-y-2"
-          >
-            <Radio className="w-6 h-6 text-cyan-400" />
-            <div className="font-bold text-sm text-white">
-              {isAndroidNative ? 'بث عبر تطبيق خارجي (Cast / VLC)' : 'AirPlay / Smart TV'}
-            </div>
-            <p className="text-[11px] text-slate-400">
-              {isAndroidNative
-                ? 'إرسال رابط البث مباشرة لتطبيقات البث مثل Web Video Caster أو BubbleUPnP أو VLC'
-                : 'استخدام نظام البث المدمج في الموبايل أو المتصفح للشاشات الذكية'}
-            </p>
-          </button>
-        </div>
+            <button
+              onClick={handleRemotePlayback}
+              className="p-4 rounded-2xl bg-white/5 hover:bg-cyan-600/20 border border-white/10 hover:border-cyan-500/50 text-start transition space-y-2"
+            >
+              <Radio className="w-6 h-6 text-cyan-400" />
+              <div className="font-bold text-sm text-white">AirPlay / Smart TV</div>
+              <p className="text-[11px] text-slate-400">
+                استخدام نظام البث المدمج في المتصفح للشاشات الذكية
+              </p>
+            </button>
+          </div>
+        )}
 
         {/* Option 2: Basha Companion Cast */}
         <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-3">
@@ -431,7 +442,7 @@ export const CastModal: React.FC<CastModalProps> = ({ activeVideoEl }) => {
             className="w-full py-2.5 px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 flex items-center justify-center gap-2 transition"
           >
             {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
-            نسخ رابط البث المباشر (لـ VLC أو DLNA)
+            نسخ رابط البث المباشر
           </button>
         )}
 
