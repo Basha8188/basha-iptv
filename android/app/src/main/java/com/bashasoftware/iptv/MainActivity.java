@@ -13,8 +13,15 @@ import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.getcapacitor.BridgeActivity;
 
+import org.json.JSONObject;
+
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 public class MainActivity extends BridgeActivity {
     private boolean bridgeAttached = false;
+    private final ExecutorService castExecutor = Executors.newCachedThreadPool();
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -45,8 +52,21 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        castExecutor.shutdownNow();
         LocalIptvProxy.stop();
         super.onDestroy();
+    }
+
+    private void invokeJsCallback(String callbackName, String jsonPayload) {
+        if (callbackName == null || callbackName.isEmpty()) return;
+        String safeName = callbackName.replaceAll("[^a-zA-Z0-9_$]", "");
+        runOnUiThread(() -> {
+            if (this.bridge != null && this.bridge.getWebView() != null) {
+                String js = "if (typeof window['" + safeName + "'] === 'function') { window['"
+                    + safeName + "'](" + jsonPayload + "); }";
+                this.bridge.getWebView().evaluateJavascript(js, null);
+            }
+        });
     }
 
     public class BashaAndroidBridge {
@@ -80,6 +100,43 @@ public class MainActivity extends BridgeActivity {
                     }
                 }
             });
+        }
+
+        @JavascriptInterface
+        public void discoverTvsAsync(String callbackName) {
+            castExecutor.execute(() -> {
+                List<AndroidCastManager.TvDevice> devices =
+                    AndroidCastManager.discoverTvs(getApplicationContext());
+                String json = AndroidCastManager.toJson(devices);
+                invokeJsCallback(callbackName, json);
+            });
+        }
+
+        @JavascriptInterface
+        public void castToDlnaAsync(String controlUrl, String streamUrl, String title, String callbackName) {
+            castExecutor.execute(() -> {
+                JSONObject result = new JSONObject();
+                try {
+                    AndroidCastManager.castToDlna(controlUrl, streamUrl, title);
+                    result.put("ok", true);
+                } catch (Exception e) {
+                    try {
+                        result.put("ok", false);
+                        result.put("error", e.getMessage() != null ? e.getMessage() : "خطأ في الاتصال بالشاشة");
+                    } catch (Exception ignored) {}
+                }
+                invokeJsCallback(callbackName, result.toString());
+            });
+        }
+
+        @JavascriptInterface
+        public void openSystemCastSettings() {
+            runOnUiThread(() -> AndroidCastManager.openSystemCastSettings(MainActivity.this));
+        }
+
+        @JavascriptInterface
+        public void openExternalCastApp(String url, String title) {
+            runOnUiThread(() -> AndroidCastManager.openExternalCastApp(MainActivity.this, url, title));
         }
     }
 }

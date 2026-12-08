@@ -1,9 +1,22 @@
 package com.bashasoftware.iptv;
 
+import android.app.AlertDialog;
+import android.app.PendingIntent;
+import android.app.PictureInPictureParams;
+import android.app.RemoteAction;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Icon;
+import android.os.Build;
 import android.os.Bundle;
+import android.util.Rational;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -16,12 +29,14 @@ import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.annotation.OptIn;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -30,6 +45,12 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 @OptIn(markerClass = UnstableApi.class)
 public class NativePlayerActivity extends AppCompatActivity {
 
@@ -37,12 +58,22 @@ public class NativePlayerActivity extends AppCompatActivity {
     public static final String EXTRA_TITLE = "stream_title";
     public static final String EXTRA_USER_AGENT = "stream_ua";
 
+    private static final String ACTION_PIP_TOGGLE_PLAY = "com.bashasoftware.iptv.PIP_TOGGLE_PLAY";
+
     private ExoPlayer player;
     private PlayerView playerView;
     private LinearLayout topBar;
+    private TextView titleView;
     private int resizeIndex = 0;
     private boolean isLandscape = true;
     private int retryAttempts = 0;
+    private boolean pipReceiverRegistered = false;
+
+    private String currentUrl = "";
+    private String currentTitle = "Basha IPTV";
+    private String currentUserAgent = "BashaIPTV/2.0 (SmartTV; Android TV)";
+
+    private final ExecutorService castExecutor = Executors.newSingleThreadExecutor();
 
     private final int[] resizeModes = new int[] {
         AspectRatioFrameLayout.RESIZE_MODE_FIT,
@@ -50,6 +81,20 @@ public class NativePlayerActivity extends AppCompatActivity {
         AspectRatioFrameLayout.RESIZE_MODE_ZOOM
     };
     private final String[] resizeLabels = new String[] { "Fit", "Fill", "Zoom" };
+
+    private final BroadcastReceiver pipActionReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (ACTION_PIP_TOGGLE_PLAY.equals(intent.getAction()) && player != null) {
+                if (player.isPlaying()) {
+                    player.pause();
+                } else {
+                    player.play();
+                }
+                updatePipParams();
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -60,15 +105,7 @@ public class NativePlayerActivity extends AppCompatActivity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         enableImmersiveMode();
 
-        String streamUrl = getIntent().getStringExtra(EXTRA_URL);
-        String streamTitle = getIntent().getStringExtra(EXTRA_TITLE);
-        String userAgent = getIntent().getStringExtra(EXTRA_USER_AGENT);
-        if (streamTitle == null || streamTitle.isEmpty()) streamTitle = "Basha IPTV";
-        if (userAgent == null || userAgent.isEmpty()) {
-            userAgent = "BashaIPTV/2.0 (SmartTV; Android TV)";
-        }
-
-        if (streamUrl == null || streamUrl.isEmpty()) {
+        if (!extractIntentExtras(getIntent())) {
             Toast.makeText(this, "رابط البث غير صالح", Toast.LENGTH_SHORT).show();
             finish();
             return;
@@ -90,11 +127,11 @@ public class NativePlayerActivity extends AppCompatActivity {
         playerView.setUseController(true);
         root.addView(playerView);
 
-        // Sleek floating top bar (Back + Title + Aspect Ratio + Rotate)
+        // Sleek floating top bar (Back + Title + PiP + Cast + Aspect Ratio + Rotate)
         topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        int padH = dp(16);
+        int padH = dp(14);
         int padV = dp(12);
         topBar.setPadding(padH, padV, padH, padV);
         GradientDrawable grad = new GradientDrawable(
@@ -113,17 +150,39 @@ public class NativePlayerActivity extends AppCompatActivity {
         backBtn.setOnClickListener(v -> finish());
         topBar.addView(backBtn);
 
-        TextView titleView = new TextView(this);
-        titleView.setText(streamTitle);
+        titleView = new TextView(this);
+        titleView.setText(currentTitle);
         titleView.setTextColor(Color.WHITE);
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         titleView.setMaxLines(1);
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
             0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
         );
-        titleParams.setMargins(dp(12), 0, dp(12), 0);
+        titleParams.setMargins(dp(10), 0, dp(10), 0);
         titleView.setLayoutParams(titleParams);
         topBar.addView(titleView);
+
+        // Picture-in-Picture (Floating Mini-Player like YouTube)
+        if (supportsPip()) {
+            TextView pipBtn = makePillButton("⧉ تصغير", Color.parseColor("#CC0ea5e9"));
+            LinearLayout.LayoutParams pipParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            pipParams.setMarginEnd(dp(8));
+            pipBtn.setLayoutParams(pipParams);
+            pipBtn.setOnClickListener(v -> enterPiPMode());
+            topBar.addView(pipBtn);
+        }
+
+        // Cast to Smart TV button
+        TextView castBtn = makePillButton("📺 بث", Color.parseColor("#CC10b981"));
+        LinearLayout.LayoutParams castParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        castParams.setMarginEnd(dp(8));
+        castBtn.setLayoutParams(castParams);
+        castBtn.setOnClickListener(v -> showCastDialog());
+        topBar.addView(castBtn);
 
         TextView aspectBtn = makePillButton("Fit", Color.parseColor("#CC7c3aed"));
         aspectBtn.setOnClickListener(v -> {
@@ -152,10 +211,46 @@ public class NativePlayerActivity extends AppCompatActivity {
 
         // Sync top bar visibility with PlayerView controller
         playerView.setControllerVisibilityListener(
-            (PlayerView.ControllerVisibilityListener) visibility -> topBar.setVisibility(visibility)
+            (PlayerView.ControllerVisibilityListener) visibility -> {
+                if (isInPipModeNow()) {
+                    topBar.setVisibility(View.GONE);
+                } else {
+                    topBar.setVisibility(visibility);
+                }
+            }
         );
 
-        initPlayer(streamUrl, userAgent);
+        registerPipReceiver();
+        initPlayer(currentUrl, currentUserAgent);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (extractIntentExtras(intent)) {
+            if (titleView != null) titleView.setText(currentTitle);
+            retryAttempts = 0;
+            if (player != null) {
+                player.setMediaItem(MediaItem.fromUri(currentUrl));
+                player.prepare();
+                player.setPlayWhenReady(true);
+            } else {
+                initPlayer(currentUrl, currentUserAgent);
+            }
+        }
+    }
+
+    private boolean extractIntentExtras(Intent intent) {
+        if (intent == null) return false;
+        String url = intent.getStringExtra(EXTRA_URL);
+        if (url == null || url.isEmpty()) return false;
+        String title = intent.getStringExtra(EXTRA_TITLE);
+        String ua = intent.getStringExtra(EXTRA_USER_AGENT);
+        currentUrl = url;
+        currentTitle = (title != null && !title.isEmpty()) ? title : "Basha IPTV";
+        currentUserAgent = (ua != null && !ua.isEmpty()) ? ua : "BashaIPTV/2.0 (SmartTV; Android TV)";
+        return true;
     }
 
     private void initPlayer(String streamUrl, String userAgent) {
@@ -183,6 +278,16 @@ public class NativePlayerActivity extends AppCompatActivity {
 
         player.addListener(new Player.Listener() {
             @Override
+            public void onIsPlayingChanged(boolean isPlaying) {
+                updatePipParams();
+            }
+
+            @Override
+            public void onVideoSizeChanged(@NonNull VideoSize videoSize) {
+                updatePipParams();
+            }
+
+            @Override
             public void onPlayerError(@NonNull PlaybackException error) {
                 if (retryAttempts < 2) {
                     retryAttempts++;
@@ -202,14 +307,181 @@ public class NativePlayerActivity extends AppCompatActivity {
         player.setMediaItem(mediaItem);
         player.prepare();
         player.setPlayWhenReady(true);
+        updatePipParams();
+    }
+
+    private boolean supportsPip() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            && getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
+    }
+
+    private boolean isInPipModeNow() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
+    }
+
+    private PictureInPictureParams buildPipParams() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null;
+
+        Rational aspect = new Rational(16, 9);
+        if (player != null) {
+            VideoSize vs = player.getVideoSize();
+            if (vs.width > 0 && vs.height > 0) {
+                float ratio = (float) vs.width / (float) vs.height;
+                if (ratio >= 0.45f && ratio <= 2.35f) {
+                    aspect = new Rational(vs.width, vs.height);
+                }
+            }
+        }
+
+        boolean playing = player != null && player.isPlaying();
+        Intent toggleIntent = new Intent(ACTION_PIP_TOGGLE_PLAY).setPackage(getPackageName());
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent pendingIntent = PendingIntent.getBroadcast(this, 101, toggleIntent, piFlags);
+        Icon icon = Icon.createWithResource(
+            this,
+            playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play
+        );
+        String label = playing ? "إيقاف مؤقت" : "تشغيل";
+        RemoteAction playPauseAction = new RemoteAction(icon, label, label, pendingIntent);
+
+        PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder()
+            .setAspectRatio(aspect)
+            .setActions(Collections.singletonList(playPauseAction));
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(playing);
+            builder.setSeamlessResizeEnabled(true);
+        }
+        return builder.build();
+    }
+
+    private void updatePipParams() {
+        if (!supportsPip() || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        try {
+            PictureInPictureParams params = buildPipParams();
+            if (params != null) {
+                setPictureInPictureParams(params);
+            }
+        } catch (Exception ignored) {
+            // ignore on devices with restricted PiP state
+        }
+    }
+
+    private void enterPiPMode() {
+        if (!supportsPip() || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            Toast.makeText(this, "وضع الشاشة المصغرة غير مدعوم على هذا الجهاز", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            topBar.setVisibility(View.GONE);
+            playerView.hideController();
+            PictureInPictureParams params = buildPipParams();
+            if (params != null) {
+                enterPictureInPictureMode(params);
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "تأكد من تفعيل إذن صورة داخل صورة للتطبيق من الإعدادات", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (supportsPip() && player != null && player.isPlaying() && !isInPipModeNow()) {
+            enterPiPMode();
+        }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, @NonNull Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        if (isInPictureInPictureMode) {
+            topBar.setVisibility(View.GONE);
+            playerView.hideController();
+            playerView.setUseController(false);
+        } else {
+            playerView.setUseController(true);
+            enableImmersiveMode();
+            if (player != null && !player.isPlaying()) {
+                player.setPlayWhenReady(true);
+            }
+        }
+    }
+
+    private void showCastDialog() {
+        Toast.makeText(this, "جاري البحث عن الشاشات الذكية على نفس الواي فاي...", Toast.LENGTH_SHORT).show();
+
+        castExecutor.execute(() -> {
+            List<AndroidCastManager.TvDevice> devices = AndroidCastManager.discoverTvs(getApplicationContext());
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+
+                List<String> labels = new ArrayList<>();
+                for (AndroidCastManager.TvDevice dev : devices) {
+                    labels.add("📺 " + dev.name + " (" + dev.host + ")");
+                }
+                labels.add("📡 بث الشاشة (Smart View / Chromecast)");
+                labels.add("🔗 فتح في تطبيق بث خارجي (Web Video Caster / VLC)");
+
+                String title = devices.isEmpty()
+                    ? "إرسال للتليفزيون (لم يتم العثور على DLNA تلقائياً)"
+                    : "اختر الشاشة للبث المباشر (" + devices.size() + ")";
+
+                new AlertDialog.Builder(this)
+                    .setTitle(title)
+                    .setItems(labels.toArray(new String[0]), (dialog, which) -> {
+                        if (which < devices.size()) {
+                            AndroidCastManager.TvDevice chosen = devices.get(which);
+                            Toast.makeText(this, "جاري إرسال البث إلى " + chosen.name + "...", Toast.LENGTH_SHORT).show();
+                            castExecutor.execute(() -> {
+                                try {
+                                    AndroidCastManager.castToDlna(chosen.controlUrl, currentUrl, currentTitle);
+                                    runOnUiThread(() -> Toast.makeText(
+                                        NativePlayerActivity.this,
+                                        "تم إرسال \"" + currentTitle + "\" إلى " + chosen.name + " بنجاح!",
+                                        Toast.LENGTH_LONG
+                                    ).show());
+                                } catch (Exception err) {
+                                    runOnUiThread(() -> Toast.makeText(
+                                        NativePlayerActivity.this,
+                                        "تعذر الإرسال: " + err.getMessage(),
+                                        Toast.LENGTH_LONG
+                                    ).show());
+                                }
+                            });
+                        } else if (which == devices.size()) {
+                            AndroidCastManager.openSystemCastSettings(this);
+                        } else {
+                            AndroidCastManager.openExternalCastApp(this, currentUrl, currentTitle);
+                        }
+                    })
+                    .setNegativeButton("إلغاء", null)
+                    .show();
+            });
+        });
+    }
+
+    private void registerPipReceiver() {
+        if (pipReceiverRegistered) return;
+        IntentFilter filter = new IntentFilter(ACTION_PIP_TOGGLE_PLAY);
+        ContextCompat.registerReceiver(
+            this,
+            pipActionReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        );
+        pipReceiverRegistered = true;
     }
 
     private TextView makePillButton(String text, int bgColor) {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(Color.WHITE);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        tv.setPadding(dp(12), dp(7), dp(12), dp(7));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setPadding(dp(11), dp(7), dp(11), dp(7));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(bgColor);
         bg.setCornerRadius(dp(12));
@@ -240,18 +512,36 @@ public class NativePlayerActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        enableImmersiveMode();
-        if (player != null) player.setPlayWhenReady(true);
+        if (!isInPipModeNow()) {
+            enableImmersiveMode();
+            if (player != null) player.setPlayWhenReady(true);
+        }
     }
 
     @Override
     protected void onPause() {
         super.onPause();
-        if (player != null) player.setPlayWhenReady(false);
+        // Do NOT pause playback when transitioning into Picture-in-Picture mode!
+        if (!isInPipModeNow() && player != null) {
+            player.setPlayWhenReady(false);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (player != null) {
+            player.setPlayWhenReady(false);
+        }
     }
 
     @Override
     protected void onDestroy() {
+        if (pipReceiverRegistered) {
+            try { unregisterReceiver(pipActionReceiver); } catch (Exception ignored) {}
+            pipReceiverRegistered = false;
+        }
+        castExecutor.shutdownNow();
         if (player != null) {
             player.release();
             player = null;

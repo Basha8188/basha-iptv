@@ -141,6 +141,15 @@ declare global {
     BashaAndroid?: {
       openNativePlayer: (url: string, title: string, userAgent: string) => void;
       setLandscape: (landscape: boolean) => void;
+      discoverTvsAsync?: (callbackName: string) => void;
+      castToDlnaAsync?: (
+        controlUrl: string,
+        streamUrl: string,
+        title: string,
+        callbackName: string
+      ) => void;
+      openSystemCastSettings?: () => void;
+      openExternalCastApp?: (url: string, title: string) => void;
     };
     bashaDesktop?: {
       isElectron: boolean;
