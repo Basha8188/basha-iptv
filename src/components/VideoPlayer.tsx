@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import Hls from 'hls.js';
-import mpegts from 'mpegts.js';
+import type Hls from 'hls.js';
+import type mpegts from 'mpegts.js';
 import {
   Play,
   Pause,
@@ -37,6 +37,7 @@ interface VideoPlayerProps {
   channel: ChannelItem;
   compact?: boolean;
   mutedOverride?: boolean;
+  castPreview?: boolean;
   onClose?: () => void;
   onExpand?: () => void;
   channelList?: ChannelItem[];
@@ -91,6 +92,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   channel,
   compact = false,
   mutedOverride,
+  castPreview = false,
   onClose,
   onExpand,
   channelList = [],
@@ -117,6 +119,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [muted, setMuted] = useState(Boolean(mutedOverride));
   const [volume, setVolume] = useState(1);
   const [currentTime, setCurrentTime] = useState(0);
+  const [canSeek, setCanSeek] = useState(false);
+  const restoredChannel = useRef<string | null>(null);
   const [duration, setDuration] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isLandscape, setIsLandscape] = useState(false);
@@ -307,7 +311,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       settings.useProxy,
       settings.customUserAgent
     );
-    const lowerRaw = channel.url.toLowerCase();
+    const lowerRaw = channel.url.split(/[?#]/, 1)[0].toLowerCase();
     const onAndroidNative = isCapacitorNative();
 
     const isDirectVodFile = /\.(mp4|mkv|webm|mov|m4v|avi)(\?|$)/i.test(lowerRaw);
@@ -316,7 +320,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       (lowerRaw.includes('.m3u8') ||
         lowerRaw.includes('/hls/') ||
         (channel.kind === 'live' && !lowerRaw.endsWith('.ts')));
-    const isMpegTs = lowerRaw.endsWith('.ts') && mpegts.isSupported();
+    const isMpegTs = lowerRaw.endsWith('.ts');
 
     if (
       isDirectVodFile ||
@@ -326,108 +330,125 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       return () => cleanupEngines();
     }
 
-    if (isHls && Hls.isSupported()) {
-      setStats((s) => ({ ...s, engine: 'HLS.js (Pro ABR)' }));
-      const hls = new Hls({
-        enableWorker: true,
-        lowLatencyMode: settings.lowLatencyMode,
-        startLevel: -1,
-        abrEwmaDefaultEstimate: 20_000_000,
-        capLevelToPlayerSize: false,
-        backBufferLength: 30,
-        maxBufferLength: 45,
-        maxMaxBufferLength: 90,
-        manifestLoadingMaxRetry: 3,
-        levelLoadingMaxRetry: 3,
-        fragLoadingMaxRetry: 3,
-      });
-      hlsRef.current = hls;
-      hls.loadSource(resolvedUrl);
-      hls.attachMedia(video);
-
-      hls.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
-        const levels: QualityLevel[] = data.levels
-          .map((lvl, idx) => ({
-            index: idx,
-            height: lvl.height || 0,
-            label:
-              lvl.height >= 2000
-                ? '4K UHD (2160p)'
-                : lvl.height >= 1400
-                  ? '2K (1440p)'
-                  : lvl.height
-                    ? `${lvl.height}p`
-                    : `${Math.round(lvl.bitrate / 1000)} kbps`,
-            bitrate: lvl.bitrate,
-          }))
-          .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
-
-        setQualities(levels);
-        video.play().catch(() => setPlaying(false));
-      });
-
-      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_e, data) => {
-        setAudioTracks(
-          data.audioTracks.map((t, idx) => ({
-            index: idx,
-            name: t.name || t.lang || `Audio ${idx + 1}`,
-          }))
-        );
-      });
-
-      hls.on(Hls.Events.LEVEL_SWITCHED, (_e, data) => {
-        const lvl = hls.levels[data.level];
-        if (lvl) {
-          setStats((s) => ({
-            ...s,
-            bitrateKbps: Math.round(lvl.bitrate / 1000),
-          }));
-        }
-      });
-
-      hls.on(Hls.Events.ERROR, (_e, data) => {
-        if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          if (onAndroidNative || data.response?.code === 0) {
-            playNativeDirect(video, resolvedUrl, 'Native Fallback');
-            return;
-          }
-          if (settings.autoReconnect) {
-            hls.startLoad();
-            return;
-          }
-        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          hls.recoverMediaError();
-          return;
-        }
-        setErrorMsg(`تعذر تشغيل البث (${data.details})`);
-        setBuffering(false);
-      });
-    } else if (isMpegTs) {
-      setStats((s) => ({ ...s, engine: 'MPEG-TS Live' }));
-      const player = mpegts.createPlayer(
-        {
-          type: 'mpegts',
-          isLive: channel.kind === 'live',
-          url: resolvedUrl,
-        },
-        {
+    let cancelled = false;
+    const loadEngine = async () => {
+      const [hlsModule, tsModule] = await Promise.all([
+        isHls ? import('hls.js') : null,
+        isMpegTs ? import('mpegts.js') : null,
+      ]);
+      if (cancelled) return;
+      const Hls = hlsModule?.default;
+      const mpegts = tsModule?.default;
+      if (Hls?.isSupported()) {
+        setStats((s) => ({ ...s, engine: 'HLS.js (Pro ABR)' }));
+        const hls = new Hls({
           enableWorker: true,
-          liveBufferLatencyChasing: settings.lowLatencyMode,
-        }
-      );
-      mpegtsRef.current = player;
-      player.attachMediaElement(video);
-      player.load();
-      Promise.resolve(player.play()).catch(() => setPlaying(false));
-      player.on(mpegts.Events.ERROR, () => {
-        playNativeDirect(video, resolvedUrl, 'Native TS Fallback');
-      });
-    } else {
-      playNativeDirect(video, resolvedUrl, 'Native HTML5');
-    }
+          lowLatencyMode: settings.lowLatencyMode || channel.kind === 'live',
+          ...(channel.kind === 'live' && { maxLiveSyncPlaybackRate: 1.12 }),
+          startLevel: -1,
+          abrEwmaDefaultEstimate: 20_000_000,
+          capLevelToPlayerSize: false,
+          backBufferLength: 30,
+          maxBufferLength: 45,
+          maxMaxBufferLength: 90,
+          manifestLoadingMaxRetry: 3,
+          levelLoadingMaxRetry: 3,
+          fragLoadingMaxRetry: 3,
+        });
+        hlsRef.current = hls;
+        hls.loadSource(resolvedUrl);
+        hls.attachMedia(video);
 
+        hls.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
+          const levels: QualityLevel[] = data.levels
+            .map((lvl, idx) => ({
+              index: idx,
+              height: lvl.height || 0,
+              label:
+                lvl.height >= 2000
+                  ? '4K UHD (2160p)'
+                  : lvl.height >= 1400
+                    ? '2K (1440p)'
+                    : lvl.height
+                      ? `${lvl.height}p`
+                      : `${Math.round(lvl.bitrate / 1000)} kbps`,
+              bitrate: lvl.bitrate,
+            }))
+            .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
+
+          setQualities(levels);
+          video.play().catch(() => setPlaying(false));
+        });
+
+        hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_e, data) => {
+          setAudioTracks(
+            data.audioTracks.map((t, idx) => ({
+              index: idx,
+              name: t.name || t.lang || `Audio ${idx + 1}`,
+            }))
+          );
+        });
+
+        hls.on(Hls.Events.LEVEL_SWITCHED, (_e, data) => {
+          const lvl = hls.levels[data.level];
+          if (lvl) {
+            setStats((s) => ({
+              ...s,
+              bitrateKbps: Math.round(lvl.bitrate / 1000),
+            }));
+          }
+        });
+
+        let reconnectAttempts = 0;
+        hls.on(Hls.Events.FRAG_BUFFERED, () => { reconnectAttempts = 0; });
+        hls.on(Hls.Events.ERROR, (_e, data) => {
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            if (onAndroidNative || data.response?.code === 0) {
+              playNativeDirect(video, resolvedUrl, 'Native Fallback');
+              return;
+            }
+            if (settings.autoReconnect && reconnectAttempts++ < 2) {
+              hls.startLoad();
+              return;
+            }
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && reconnectAttempts++ < 2) {
+            hls.recoverMediaError();
+            return;
+          }
+          setErrorMsg(`تعذر تشغيل البث (${data.details})`);
+          setBuffering(false);
+        });
+      } else if (mpegts?.isSupported()) {
+        setStats((s) => ({ ...s, engine: 'MPEG-TS Live' }));
+        const player = mpegts.createPlayer(
+          {
+            type: 'mpegts',
+            isLive: channel.kind === 'live',
+            url: resolvedUrl,
+          },
+          {
+            enableWorker: true,
+            liveBufferLatencyChasing: settings.lowLatencyMode || channel.kind === 'live',
+          }
+        );
+        mpegtsRef.current = player;
+        player.attachMediaElement(video);
+        player.load();
+        Promise.resolve(player.play()).catch(() => setPlaying(false));
+        player.on(mpegts.Events.ERROR, () => {
+          playNativeDirect(video, resolvedUrl, 'Native TS Fallback');
+        });
+      } else {
+        playNativeDirect(video, resolvedUrl, 'Native HTML5');
+      }
+
+    };
+    void loadEngine().catch(() => {
+      if (!cancelled) playNativeDirect(video, resolvedUrl, 'Native HTML5');
+    });
     return () => {
+      cancelled = true;
       cleanupEngines();
     };
   }, [
@@ -507,13 +528,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           setMuted(video.muted);
           break;
         case 'ArrowRight':
-          if (channel.kind !== 'live') {
+          if (canSeek) {
             video.currentTime = Math.min(video.duration || 0, video.currentTime + 10);
           }
           bumpControls();
           break;
         case 'ArrowLeft':
-          if (channel.kind !== 'live') {
+          if (canSeek) {
             video.currentTime = Math.max(0, video.currentTime - 10);
           }
           bumpControls();
@@ -527,13 +548,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [compact, channel.kind, showZapper, showSettingsMenu, bumpControls]);
+  }, [compact, canSeek, showZapper, showSettingsMenu, bumpControls]);
 
   const togglePlay = () => {
     const video = videoRef.current;
     if (!video) return;
-    if (video.paused) video.play().catch(() => {});
-    else video.pause();
+    if (video.paused) {
+      if (channel.kind === 'live') {
+        const livePosition = hlsRef.current?.liveSyncPosition;
+        if (livePosition != null && livePosition - video.currentTime > 3) video.currentTime = livePosition;
+        else if (livePosition == null && video.seekable.length > 0) {
+          const end = video.seekable.end(video.seekable.length - 1);
+          if (Number.isFinite(end) && end - video.currentTime > 5) video.currentTime = end - 2;
+        }
+      }
+      video.play().catch(() => {});
+    } else video.pause();
   };
 
   const toggleFullscreen = async () => {
@@ -642,17 +672,38 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         className={`w-full h-full ${videoObjectFitClass} transition-all`}
         playsInline
         autoPlay
-        muted={muted}
+        muted={muted || castPreview}
         onPlay={() => {
           setPlaying(true);
           setBuffering(false);
         }}
-        onPause={() => setPlaying(false)}
+        onPause={(e) => {
+          setPlaying(false);
+          const video = e.currentTarget;
+          if (!compact && canSeek && video.currentTime > 0) {
+            void recordWatchProgress(channel, video.currentTime, video.duration);
+          }
+        }}
         onWaiting={() => setBuffering(true)}
         onPlaying={() => setBuffering(false)}
         onCanPlay={() => setBuffering(false)}
         onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-        onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+        onLoadedMetadata={(e) => {
+          const video = e.currentTarget;
+          setDuration(video.duration);
+          setCanSeek(channel.kind !== 'live' && Number.isFinite(video.duration) && video.seekable.length > 0);
+        }}
+        onProgress={(e) => {
+          const video = e.currentTarget;
+          const seekable = channel.kind !== 'live' && video.seekable.length > 0 && Number.isFinite(video.duration);
+          setCanSeek(seekable);
+          if (!compact && seekable && restoredChannel.current !== channel.id) {
+            restoredChannel.current = channel.id;
+            const position = channel.startPosition ?? useAppStore.getState().history.find(item => item.channelId === channel.id)?.position;
+            if (position && position < video.duration - 2) video.currentTime = position;
+          }
+        }}
+        onEmptied={() => setCanSeek(false)}
         onError={() => {
           if (!hlsRef.current && !mpegtsRef.current) {
             setErrorMsg('تعذر تشغيل هذا الرابط. جرّب إعادة المحاولة أو تأكد من اتصال الإنترنت.');
@@ -716,9 +767,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
             <span className="text-xs font-bold text-white truncate">{channel.name}</span>
           </div>
-          <span className="text-[10px] px-2 py-0.5 rounded bg-white/10 text-slate-200">
-            {muted ? 'مكتوم' : 'الصوت نشط'}
-          </span>
+          <div className="flex shrink-0 items-center gap-1" onClick={event => event.stopPropagation()}>
+            {canSeek && (
+              <button aria-label="رجوع ١٠ ثوانٍ" className="rounded bg-black/75 px-2 py-1 text-xs"
+                onClick={() => { if (videoRef.current) videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 10); }}>−10</button>
+            )}
+            <button aria-label={playing ? 'إيقاف مؤقت' : 'تشغيل'} className="rounded bg-black/75 p-1.5" onClick={togglePlay}>
+              {playing ? <Pause size={15} /> : <Play size={15} />}
+            </button>
+            {canSeek && (
+              <button aria-label="تقديم ١٠ ثوانٍ" className="rounded bg-black/75 px-2 py-1 text-xs"
+                onClick={() => { if (videoRef.current) videoRef.current.currentTime = Math.min(duration, videoRef.current.currentTime + 10); }}>+10</button>
+            )}
+          </div>
         </div>
       )}
 
@@ -807,7 +868,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           </div>
 
           <div className="p-3 sm:p-5 bg-gradient-to-t from-black/90 via-black/55 to-transparent space-y-2.5">
-            {channel.kind !== 'live' && duration > 0 && (
+            {canSeek && (
               <div className="flex items-center gap-3 text-xs text-slate-300">
                 <span className="font-mono">{formatTime(currentTime)}</span>
                 <input
@@ -839,7 +900,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   )}
                 </button>
 
-                {channel.kind !== 'live' && (
+                {canSeek && (
                   <>
                     <button
                       onClick={() => {

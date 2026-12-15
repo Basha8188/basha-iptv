@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+
 /**
  * Resolves a stream or API URL so it plays reliably across:
  * - Electron Desktop (direct, webSecurity disabled + header injection)
@@ -16,6 +18,7 @@ export function isCapacitorNative(): boolean {
 }
 
 export const ANDROID_LOCAL_PROXY_BASE = 'http://127.0.0.1:45891/proxy';
+export const WEB_PROXY_BASE = import.meta.env.VITE_IPTV_PROXY_URL || (import.meta.env.DEV ? '/api/proxy' : '');
 
 export function resolveStreamUrl(
   rawUrl: string,
@@ -44,7 +47,7 @@ export function resolveStreamUrl(
     return `${ANDROID_LOCAL_PROXY_BASE}?url=${encodeURIComponent(rawUrl)}${uaParam}`;
   }
 
-  return `/api/proxy?url=${encodeURIComponent(rawUrl)}${uaParam}`;
+  return WEB_PROXY_BASE ? `${WEB_PROXY_BASE}?url=${encodeURIComponent(rawUrl)}${uaParam}` : rawUrl;
 }
 
 export async function fetchWithFallback(
@@ -52,18 +55,17 @@ export async function fetchWithFallback(
   useProxy: boolean,
   customUserAgent?: string
 ): Promise<Response> {
-  const target = resolveStreamUrl(url, useProxy, customUserAgent);
+  const resolveFetchUrl = (proxy: boolean) => {
+    const resolved = resolveStreamUrl(url, proxy, customUserAgent);
+    return resolved !== url && resolved.includes('?url=') ? `${resolved}&raw=1` : resolved;
+  };
+  const target = resolveFetchUrl(useProxy);
+  const fallback = resolveFetchUrl(!useProxy);
   try {
-    const res = await fetch(target);
-    if (res.ok) return res;
-    if (!target.includes('/proxy?url=') && !isElectronEnv()) {
-      return await fetch(resolveStreamUrl(url, true, customUserAgent));
-    }
-    return res;
-  } catch (err) {
-    if (!target.includes('/proxy?url=') && !isElectronEnv()) {
-      return await fetch(resolveStreamUrl(url, true, customUserAgent));
-    }
-    throw err;
+    const res = await fetch(target, { signal: AbortSignal.timeout(25000) });
+    if (res.ok || target === fallback || useProxy && res.status !== 404) return res;
+  } catch (error) {
+    if (target === fallback) throw error;
   }
+  return fetch(fallback, { signal: AbortSignal.timeout(25000) });
 }

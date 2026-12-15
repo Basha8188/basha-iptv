@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { useAppStore, type NavTab } from './store/useAppStore';
 import { db } from './db/database';
-import type { ChannelItem } from './types/iptv';
+import type { ChannelItem, GoogleCastCommand, GoogleCastStatus } from './types/iptv';
 import { LiveTvView } from './components/LiveTvView';
 import { VodGridView } from './components/VodGridView';
 import { MultiViewScreen } from './components/MultiViewScreen';
@@ -41,6 +41,11 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
   { id: 'playlists', label: 'الاشتراكات', icon: <FolderKanban className="w-5 h-5" /> },
   { id: 'settings', label: 'الإعدادات', icon: <Settings className="w-5 h-5" /> },
 ];
+
+const EN_NAV_LABELS: Record<NavTab, string> = {
+  live: 'Live TV', movies: 'Movies', series: 'Series', multiview: 'Multi-View',
+  epg: 'TV guide', favorites: 'Favorites', playlists: 'Playlists', settings: 'Settings',
+};
 
 const MOBILE_NAV_TABS: NavTab[] = ['live', 'movies', 'series', 'playlists', 'settings'];
 
@@ -66,12 +71,39 @@ export default function App() {
   const toastMessage = useAppStore((s) => s.toastMessage);
 
   const [activeVideoEl, setActiveVideoEl] = useState<HTMLVideoElement | null>(null);
+  const [googleCast, setGoogleCast] = useState<GoogleCastStatus | null>(null);
+  const [controllingCast, setControllingCast] = useState(false);
   const [zapperList, setZapperList] = useState<ChannelItem[]>([]);
   const isElectron = Boolean(window.bashaDesktop?.isElectron);
 
   useEffect(() => {
     void init();
   }, [init]);
+
+  useEffect(() => {
+    const desktop = window.bashaDesktop;
+    const unsubscribe = desktop?.onGoogleCastStatus?.(setGoogleCast);
+    void desktop?.getGoogleCastStatus?.().then(setGoogleCast).catch(() => {});
+    return unsubscribe;
+  }, []);
+
+  const controlGoogleCast = async (command: GoogleCastCommand) => {
+    setControllingCast(true);
+    try {
+      const status = await window.bashaDesktop?.controlGoogleCast?.(command);
+      if (status !== undefined) setGoogleCast(status);
+      if (!activeVideoEl || status?.channelId !== activeChannel?.id) return;
+      if (command === 'pause') activeVideoEl.pause();
+      if (command === 'play') void activeVideoEl.play().catch(() => {});
+      if ((command === 'back' || command === 'forward') && status && activeVideoEl.seekable.length) {
+        activeVideoEl.currentTime = status.position;
+      }
+    } catch (error) {
+      useAppStore.getState().showToast(error instanceof Error ? error.message : 'تعذر التحكم في التلفزيون.');
+    } finally {
+      setControllingCast(false);
+    }
+  };
 
   // Allow Escape or F11 anywhere on Desktop to exit/toggle fullscreen cleanly
   useEffect(() => {
@@ -92,8 +124,11 @@ export default function App() {
     const unsubCast = window.bashaDesktop?.onCastReceived?.((payload) => {
       playCastPayload(payload);
     });
-    const unsubPlaylist = window.bashaDesktop?.onPlaylistReceived?.((payload) => {
-      void handleTransferredPlaylist(payload);
+    const unsubPlaylist = window.bashaDesktop?.onPlaylistReceived?.((payload, id) => {
+      void handleTransferredPlaylist(payload).then(
+        () => window.bashaDesktop?.acknowledgePlaylist?.(id, true),
+        () => window.bashaDesktop?.acknowledgePlaylist?.(id, false),
+      ).catch(() => {});
     });
     return () => {
       unsubCast?.();
@@ -102,7 +137,19 @@ export default function App() {
   }, [playCastPayload, handleTransferredPlaylist]);
 
   useEffect(() => {
-    if (!activePlaylistId) return;
+    const save = (event: Event) => {
+      const { channelId, position, duration } = (event as CustomEvent<{ channelId: string; position: number; duration: number }>).detail;
+      const { activeChannel, recordWatchProgress } = useAppStore.getState();
+      if (activeChannel?.id === channelId && activeChannel.kind !== 'live' && position >= 0 && duration > 0) {
+        void recordWatchProgress(activeChannel, position, duration);
+      }
+    };
+    window.addEventListener('basha:native-progress', save);
+    return () => window.removeEventListener('basha:native-progress', save);
+  }, []);
+
+  useEffect(() => {
+    if (!activePlaylistId) { setZapperList([]); return; }
     db.channels
       .where('[playlistId+kind]')
       .equals([activePlaylistId, 'live'])
@@ -111,16 +158,69 @@ export default function App() {
       .then(setZapperList);
   }, [activePlaylistId]);
 
-  const isTvMode = settings.layoutMode === 'tv';
+  const autoTv = /Android TV|Google TV|BRAVIA|SHIELD|AFT[A-Z]|SmartTV/i.test(navigator.userAgent);
+  const isTvMode = settings.layoutMode === 'tv' || settings.layoutMode === 'auto' && autoTv;
+  const fixedDesktop = isTvMode || settings.layoutMode === 'desktop';
+  const fixedMobile = settings.layoutMode === 'mobile';
+  const mobileOnly = fixedDesktop ? 'hidden' : fixedMobile ? '' : 'md:hidden';
+  const navLabel = (item: (typeof NAV_ITEMS)[number]) => settings.language === 'en' ? EN_NAV_LABELS[item.id] : item.label;
+
+  useEffect(() => {
+    if (isElectron || window.BashaAndroid || document.querySelector('[data-cast-sdk]')) return;
+    const script = document.createElement('script');
+    script.dataset.castSdk = 'true';
+    script.src = 'https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1';
+    script.async = true;
+    document.head.append(script);
+  }, [isElectron]);
+
+  useEffect(() => {
+    if (!isTvMode) return;
+    const selector = 'button:not(:disabled), [tabindex="0"], a[href], input, select';
+    const onDirection = (event: KeyboardEvent) => {
+      const directions: Record<string, [number, number]> = {
+        ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
+      };
+      const direction = directions[event.key];
+      const focused = document.activeElement;
+      if (!direction || focused instanceof HTMLInputElement || focused instanceof HTMLSelectElement
+        || playerOpen && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return;
+      const scope = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]')).at(-1) ?? document.body;
+      const candidates = Array.from(scope.querySelectorAll<HTMLElement>(selector)).filter(element => element.getClientRects().length > 0);
+      if (!(focused instanceof HTMLElement) || !candidates.includes(focused)) {
+        candidates[0]?.focus();
+        return;
+      }
+      const rect = focused.getBoundingClientRect();
+      const x = rect.x + rect.width / 2;
+      const y = rect.y + rect.height / 2;
+      let destination: HTMLElement | undefined;
+      let best = Infinity;
+      for (const element of candidates) {
+        if (element === focused) continue;
+        const next = element.getBoundingClientRect();
+        const dx = next.x + next.width / 2 - x;
+        const dy = next.y + next.height / 2 - y;
+        const along = dx * direction[0] + dy * direction[1];
+        if (along <= 0) continue;
+        const across = Math.abs(dx * direction[1] + dy * direction[0]);
+        const score = along + 3 * across;
+        if (score < best) { best = score; destination = element; }
+      }
+      if (destination) { event.preventDefault(); destination.focus(); }
+    };
+    window.addEventListener('keydown', onDirection);
+    return () => window.removeEventListener('keydown', onDirection);
+  }, [isTvMode, playerOpen]);
 
   return (
     <div
-      className={`h-screen w-screen flex flex-col md:flex-row bg-[#07080d] text-slate-100 overflow-hidden ${
+      className={`h-screen w-screen flex ${fixedDesktop ? 'flex-row' : fixedMobile ? 'flex-col' : 'flex-col md:flex-row'} bg-[#07080d] text-slate-100 overflow-hidden ${
         isTvMode ? 'tv-mode' : ''
       }`}
     >
       {/* Desktop / Android TV Sidebar */}
-      <aside className="hidden md:flex w-64 shrink-0 flex-col bg-[#0b0d15] border-e border-white/10 p-3.5 gap-4">
+      <aside className={`${fixedDesktop ? 'flex' : fixedMobile ? 'hidden' : 'hidden md:flex'} w-52 lg:w-64 shrink-0 flex-col bg-[#0b0d15] border-e border-white/10 p-3.5 gap-4`}>
         <div className="flex items-center gap-3 px-2 py-1">
           <img
             src="./logo.png"
@@ -171,7 +271,7 @@ export default function App() {
                 }`}
               >
                 {item.icon}
-                <span>{item.label}</span>
+                <span>{navLabel(item)}</span>
               </button>
             );
           })}
@@ -190,7 +290,7 @@ export default function App() {
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
         {/* Top Bar */}
         <header className="h-14 shrink-0 border-b border-white/10 bg-[#0b0d15]/80 backdrop-blur-md px-3 sm:px-5 flex items-center justify-between gap-2.5">
-          <div className="flex md:hidden items-center gap-2 shrink-0">
+          <div className={`${mobileOnly} ${fixedDesktop ? '' : 'flex'} items-center gap-2 shrink-0`}>
             <img
               src="./logo.png"
               alt="Basha IPTV"
@@ -203,11 +303,19 @@ export default function App() {
             <Search className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 right-3 pointer-events-none" />
             <input
               type="text"
+              aria-label={settings.language === 'en' ? 'Search the current library' : 'البحث في المكتبة الحالية'}
               value={globalSearch}
               onChange={(e) => setGlobalSearch(e.target.value)}
               placeholder="ابحث عن قناة، فيلم، أو مسلسل..."
-              className="w-full pr-9 pl-3 py-1.5 sm:py-2 rounded-xl bg-white/5 border border-white/10 text-xs sm:text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-500 transition"
+              className="w-full px-9 py-1.5 sm:py-2 rounded-xl bg-white/5 border border-white/10 text-xs sm:text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-500 transition"
             />
+            {globalSearch && (
+              <button type="button" aria-label={settings.language === 'en' ? 'Clear search' : 'مسح البحث من الشريط'}
+                onClick={() => setGlobalSearch('')}
+                className="absolute left-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-300 hover:bg-white/10">
+                <X className="size-4" />
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -268,7 +376,7 @@ export default function App() {
         </header>
 
         {/* Mobile Quick User / Subscription Switcher Bar */}
-        <div className="md:hidden shrink-0 bg-[#0b0d15] border-b border-white/10 px-3 py-2 flex items-center gap-2">
+        <div className={`${mobileOnly} ${fixedDesktop ? '' : 'flex'} shrink-0 bg-[#0b0d15] border-b border-white/10 px-3 py-2 items-center gap-2`}>
           <UserCheck className="w-4 h-4 text-violet-400 shrink-0" />
           <select
             value={activePlaylistId || ''}
@@ -303,7 +411,7 @@ export default function App() {
         </main>
 
         {/* Mobile Bottom Navigation Bar */}
-        <nav className="md:hidden h-16 shrink-0 bg-[#0b0d15] border-t border-white/10 grid grid-cols-5 px-1">
+        <nav className={`${mobileOnly} ${fixedDesktop ? '' : 'grid'} h-16 shrink-0 bg-[#0b0d15] border-t border-white/10 grid-cols-5 px-1`}>
           {MOBILE_NAV_TABS.map((tabId) => {
             const item = NAV_ITEMS.find((n) => n.id === tabId)!;
             const active = activeTab === item.id;
@@ -316,7 +424,7 @@ export default function App() {
                 }`}
               >
                 {item.icon}
-                <span className="truncate">{item.label}</span>
+                <span className="truncate">{navLabel(item)}</span>
               </button>
             );
           })}
@@ -332,12 +440,38 @@ export default function App() {
             channelList={zapperList}
             onSelectChannel={(ch) => playChannel(ch, true)}
             onVideoRef={setActiveVideoEl}
+            castPreview={googleCast?.channelId === activeChannel.id && googleCast.phase !== 'IDLE'}
           />
         </div>
       )}
 
       {/* Modals */}
-      <CastModal activeVideoEl={activeVideoEl} />
+      {googleCast && (
+        <aside aria-label="التحكم في التلفزيون" className="fixed bottom-24 left-1/2 z-[45] max-w-[calc(100%-1rem)] w-max -translate-x-1/2 rounded-2xl border border-white/15 bg-slate-950/95 px-3 py-2 text-white shadow-lg sm:bottom-28">
+          <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm">
+            <span className="flex items-center gap-1 font-semibold">
+              <Cast className="size-4 text-violet-400" /> {googleCast.device}
+            </span>
+            {googleCast.phase === 'BUFFERING' && <span role="status" className="text-slate-300">جاري التحميل على التلفزيون</span>}
+            <button className="rounded-lg bg-white/10 px-2 py-1.5" disabled={controllingCast || googleCast.phase === 'BUFFERING'}
+              onClick={() => void controlGoogleCast(googleCast.phase === 'PAUSED' ? 'play' : 'pause')}>
+              {googleCast.phase === 'PAUSED' ? 'تشغيل التلفزيون' : 'إيقاف مؤقت للتلفزيون'}
+            </button>
+            {googleCast.canSeek && (
+              <>
+                <button className="rounded-lg bg-white/10 px-2 py-1.5" disabled={controllingCast}
+                  onClick={() => void controlGoogleCast('back')}>رجوع ١٠ ث</button>
+                <button className="rounded-lg bg-white/10 px-2 py-1.5" disabled={controllingCast}
+                  onClick={() => void controlGoogleCast('forward')}>تقديم ١٠ ث</button>
+              </>
+            )}
+            <button className="rounded-lg bg-rose-600/25 px-2 py-1.5" disabled={controllingCast}
+              onClick={() => void controlGoogleCast('stop')}>إيقاف الكاست</button>
+          </div>
+        </aside>
+      )}
+
+      <CastModal activeVideoEl={activeVideoEl} onGoogleCast={setGoogleCast} />
       <AddPlaylistModal />
       <ParentalPinModal />
       <QrTransferModal />

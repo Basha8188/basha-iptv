@@ -25,7 +25,10 @@ jobs:
           java-version: '21'
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
+
+      - name: Test playback and playlist handling
+        run: npm test
 
       - name: Build web assets
         run: npm run build
@@ -52,6 +55,28 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleDebug
+
+      - name: Build signed release APK
+        id: signed-release
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/basha-signing.p12
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -s "$ANDROID_KEYSTORE_PATH" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            ./gradlew assembleRelease
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload signed Basha IPTV APK
+        if: steps.signed-release.outputs.built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Basha-IPTV-Android-Release
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
 
       - name: Upload Basha IPTV Android APK
         uses: actions/upload-artifact@v4

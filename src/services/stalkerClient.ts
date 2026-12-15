@@ -1,6 +1,6 @@
 import type { ChannelItem } from '../types/iptv';
 import { normalizeSearchText } from '../db/database';
-import { fetchWithFallback } from './streamProxy';
+import { ANDROID_LOCAL_PROXY_BASE, isCapacitorNative, WEB_PROXY_BASE } from './streamProxy';
 
 function normalizePortalUrl(raw: string): string {
   let u = raw.trim().replace(/\/+$/, '');
@@ -28,24 +28,18 @@ async function stalkerRequest(params: {
     ...params.query,
     JsHttpRequest: '1-xml',
   });
-  // Pass MAC & Bearer token as query hints so our proxy can forward Cookie/Authorization cleanly
   const fullUrl = `${endpoint}?${qs.toString()}`;
-  const proxyUrl =
-    params.useProxy && !window.bashaDesktop?.isElectron
-      ? `/api/proxy?url=${encodeURIComponent(fullUrl)}&mac=${encodeURIComponent(params.mac)}${
-          params.token ? `&token=${encodeURIComponent(params.token)}` : ''
-        }${params.userAgent ? `&ua=${encodeURIComponent(params.userAgent)}` : ''}`
-      : fullUrl;
-
-  const headers: Record<string, string> = {};
-  if (params.token && window.bashaDesktop?.isElectron) {
-    headers['Authorization'] = `Bearer ${params.token}`;
+  if (window.bashaDesktop?.getStalkerJson) {
+    return await window.bashaDesktop.getStalkerJson({
+      url: fullUrl, mac: params.mac, token: params.token, userAgent: params.userAgent,
+    }) as Record<string, unknown>;
   }
-
-  const res =
-    proxyUrl.startsWith('/api/proxy')
-      ? await fetch(proxyUrl)
-      : await fetchWithFallback(fullUrl, params.useProxy, params.userAgent);
+  const proxy = isCapacitorNative() ? ANDROID_LOCAL_PROXY_BASE : WEB_PROXY_BASE;
+  if (!proxy) throw new Error('Stalker يحتاج تطبيق سطح المكتب أو Android أو بروكسي ويب مهيأ.');
+  const proxyQuery = new URLSearchParams({ url: fullUrl, mac: params.mac });
+  if (params.token) proxyQuery.set('token', params.token);
+  if (params.userAgent) proxyQuery.set('ua', params.userAgent);
+  const res = await fetch(`${proxy}?${proxyQuery}`, { signal: AbortSignal.timeout(25000) });
 
   if (!res.ok) {
     throw new Error(`فشل الاتصال ببورتال Stalker (${res.status})`);

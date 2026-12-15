@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   Plus,
+  RefreshCw,
   Trash2,
   CheckCircle2,
   Tv,
@@ -24,6 +25,9 @@ export const PlaylistsView: React.FC = () => {
   const activePlaylistId = useAppStore((s) => s.activePlaylistId);
   const setActivePlaylist = useAppStore((s) => s.setActivePlaylist);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
+  const refreshPlaylist = useAppStore((s) => s.refreshPlaylist);
+  const syncStatus = useAppStore((s) => s.syncStatus);
+  const showToast = useAppStore((s) => s.showToast);
   const setAddPlaylistModalOpen = useAppStore((s) => s.setAddPlaylistModalOpen);
   const setQrModalOpen = useAppStore((s) => s.setQrModalOpen);
 
@@ -78,10 +82,20 @@ export const PlaylistsView: React.FC = () => {
                   </span>
                 </div>
 
+                {pl.url && pl.type !== 'demo' && (
+                  <button title="تحديث القائمة" aria-label="تحديث القائمة" disabled={Boolean(syncStatus)}
+                    className="p-2 rounded-xl hover:bg-white/10 disabled:opacity-50"
+                    onClick={event => {
+                      event.stopPropagation();
+                      void refreshPlaylist(pl.id).catch(error => showToast(error instanceof Error ? error.message : 'تعذر تحديث القائمة'));
+                    }}>
+                    <RefreshCw size={16} />
+                  </button>
+                )}
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
-                    void deletePlaylist(pl.id);
+                    void deletePlaylist(pl.id).catch(() => showToast('تعذر حذف القائمة'));
                   }}
                   title="حذف القائمة"
                   className="p-2 rounded-xl hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition"
@@ -138,25 +152,33 @@ export const SettingsView: React.FC = () => {
   const showToast = useAppStore((s) => s.showToast);
 
   const [newPin, setNewPin] = useState(settings.parentalPin || '0000');
+  const [backupPassword, setBackupPassword] = useState('');
 
   const handleExport = async () => {
-    const json = await exportBackupJson();
-    const blob = new Blob([json], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `BashaIPTV_Backup_${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    showToast('تم تصدير النسخة الاحتياطية بنجاح');
+    try {
+      const json = await exportBackupJson(backupPassword);
+      const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `BashaIPTV_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast('تم تصدير النسخة الاحتياطية المشفرة');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'تعذر تصدير النسخة الاحتياطية');
+    }
   };
 
   const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const input = e.currentTarget;
+    const file = input.files?.[0];
     if (!file) return;
     try {
-      const text = await file.text();
-      await importBackupJson(text);
+      await importBackupJson(await file.text(), backupPassword);
     } catch {
-      showToast('ملف النسخة الاحتياطية غير صالح');
+      showToast('تعذر استعادة النسخة. تحقق من الملف وكلمة مرور النسخة.');
+    } finally {
+      input.value = '';
     }
   };
 
@@ -327,6 +349,11 @@ export const SettingsView: React.FC = () => {
       </div>
 
       {/* Language & Backup */}
+      <label className="block text-sm text-slate-300">
+        كلمة مرور النسخة الاحتياطية
+        <input type="password" value={backupPassword} onChange={event => setBackupPassword(event.target.value)}
+          className="mt-1 w-full rounded-xl border border-white/10 bg-black/30 px-3 py-2" autoComplete="off" />
+      </label>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
         <div className="rounded-2xl glass-panel p-4 space-y-3">
           <div className="text-sm font-bold text-white flex items-center gap-2">

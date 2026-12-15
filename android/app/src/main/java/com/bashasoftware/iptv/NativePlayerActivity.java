@@ -57,6 +57,10 @@ public class NativePlayerActivity extends AppCompatActivity {
     public static final String EXTRA_URL = "stream_url";
     public static final String EXTRA_TITLE = "stream_title";
     public static final String EXTRA_USER_AGENT = "stream_ua";
+    public static final String EXTRA_KIND = "stream_kind";
+    public static final String EXTRA_POSITION = "stream_position";
+    public static final String EXTRA_DURATION = "stream_duration";
+    public static final String EXTRA_CHANNEL_ID = "stream_channel_id";
 
     private static final String ACTION_PIP_TOGGLE_PLAY = "com.bashasoftware.iptv.PIP_TOGGLE_PLAY";
 
@@ -70,6 +74,16 @@ public class NativePlayerActivity extends AppCompatActivity {
     private boolean pipReceiverRegistered = false;
 
     private String currentUrl = "";
+    private String currentKind = "live";
+    private long initialPosition;
+    private String channelId;
+    private String dlnaTarget;
+    private boolean dlnaCanSeek;
+    private boolean castInProgress;
+    private boolean castPreviewing;
+    private TextView castPreviewButton;
+    private long castPosition;
+    private float localVolumeBeforeCast = 1f;
     private String currentTitle = "Basha IPTV";
     private String currentUserAgent = "BashaIPTV/2.0 (SmartTV; Android TV)";
 
@@ -184,6 +198,12 @@ public class NativePlayerActivity extends AppCompatActivity {
         castBtn.setOnClickListener(v -> showCastDialog());
         topBar.addView(castBtn);
 
+        castPreviewButton = makePillButton("عرض هنا", Color.parseColor("#CC334155"));
+        castPreviewButton.setContentDescription("عرض الفيديو على الموبايل أثناء بثه على التلفزيون");
+        castPreviewButton.setVisibility(View.GONE);
+        castPreviewButton.setOnClickListener(v -> toggleCastPreview());
+        topBar.addView(castPreviewButton);
+
         TextView aspectBtn = makePillButton("Fit", Color.parseColor("#CC7c3aed"));
         aspectBtn.setOnClickListener(v -> {
             resizeIndex = (resizeIndex + 1) % resizeModes.length;
@@ -232,7 +252,8 @@ public class NativePlayerActivity extends AppCompatActivity {
             if (titleView != null) titleView.setText(currentTitle);
             retryAttempts = 0;
             if (player != null) {
-                player.setMediaItem(MediaItem.fromUri(currentUrl));
+                setPlaybackItem(currentUrl, initialPosition);
+                updateSeekButtons();
                 player.prepare();
                 player.setPlayWhenReady(true);
             } else {
@@ -248,6 +269,10 @@ public class NativePlayerActivity extends AppCompatActivity {
         String title = intent.getStringExtra(EXTRA_TITLE);
         String ua = intent.getStringExtra(EXTRA_USER_AGENT);
         currentUrl = url;
+        channelId = intent.getStringExtra(EXTRA_CHANNEL_ID);
+        String kind = intent.getStringExtra(EXTRA_KIND);
+        currentKind = kind == null ? "live" : kind;
+        initialPosition = "live".equals(currentKind) ? 0 : Math.max(0, intent.getLongExtra(EXTRA_POSITION, 0));
         currentTitle = (title != null && !title.isEmpty()) ? title : "Basha IPTV";
         currentUserAgent = (ua != null && !ua.isEmpty()) ? ua : "BashaIPTV/2.0 (SmartTV; Android TV)";
         return true;
@@ -303,8 +328,8 @@ public class NativePlayerActivity extends AppCompatActivity {
             }
         });
 
-        MediaItem mediaItem = MediaItem.fromUri(streamUrl);
-        player.setMediaItem(mediaItem);
+        setPlaybackItem(streamUrl, initialPosition);
+        updateSeekButtons();
         player.prepare();
         player.setPlayWhenReady(true);
         updatePipParams();
@@ -411,7 +436,121 @@ public class NativePlayerActivity extends AppCompatActivity {
         }
     }
 
+    private void setPlaybackItem(String url, long position) {
+        MediaItem item = createMediaItem(url);
+        if ("live".equals(currentKind)) player.setMediaItem(item);
+        else player.setMediaItem(item, position);
+    }
+
+    private MediaItem createMediaItem(String url) {
+        MediaItem.Builder item = new MediaItem.Builder().setUri(url);
+        if ("live".equals(currentKind)) {
+            item.setLiveConfiguration(new MediaItem.LiveConfiguration.Builder()
+                .setMinPlaybackSpeed(0.98f).setMaxPlaybackSpeed(1.05f).build());
+        }
+        return item.build();
+    }
+
+    private void updateSeekButtons() {
+        boolean vod = !"live".equals(currentKind);
+        playerView.setShowFastForwardButton(vod);
+        playerView.setShowRewindButton(vod);
+        android.view.View timeBar = playerView.findViewById(androidx.media3.ui.R.id.exo_progress);
+        if (timeBar != null) timeBar.setVisibility(vod ? android.view.View.VISIBLE : android.view.View.GONE);
+    }
+
+    private void toggleCastPreview() {
+        if (player == null || castInProgress) return;
+        var remote = AndroidCastManager.activeClient(this);
+        if (dlnaTarget == null && (remote == null || remote.getMediaStatus() == null
+                || remote.getPlayerState() == com.google.android.gms.cast.MediaStatus.PLAYER_STATE_IDLE)) {
+            restoreLocalPlayback();
+            return;
+        }
+        castPreviewing = !castPreviewing;
+        if (castPreviewing) {
+            long position = "live".equals(currentKind) ? 0
+                : remote == null ? castPosition : Math.max(0, remote.getApproximateStreamPosition());
+            player.setVolume(0f);
+            setPlaybackItem(currentUrl, position);
+            player.prepare();
+            player.play();
+            castPreviewButton.setText("إخفاء المعاينة");
+        } else {
+            player.stop();
+            castPreviewButton.setText("عرض هنا");
+        }
+    }
+
+    private void restoreLocalPlayback() {
+        castPreviewing = false;
+        castPreviewButton.setVisibility(View.GONE);
+        if (player == null) return;
+        player.setVolume(localVolumeBeforeCast);
+        if (player.getPlaybackState() != Player.STATE_IDLE) return;
+        setPlaybackItem(currentUrl, castPosition);
+        player.prepare();
+        player.play();
+    }
+
     private void showCastDialog() {
+        if (castInProgress) return;
+        if (dlnaTarget != null) { showDlnaControls(); return; }
+        com.google.android.gms.cast.framework.media.RemoteMediaClient remote = AndroidCastManager.activeClient(this);
+        if (remote != null && remote.getMediaInfo() != null && remote.getMediaStatus() != null
+                && remote.getPlayerState() != com.google.android.gms.cast.MediaStatus.PLAYER_STATE_IDLE) {
+            List<String> labels = new ArrayList<>();
+            List<Runnable> actions = new ArrayList<>();
+            labels.add(remote.isPaused() ? "تشغيل على الشاشة" : "إيقاف مؤقت على الشاشة");
+            actions.add(() -> AndroidCastManager.toggleRemote(remote));
+            if (remote.getMediaInfo().getStreamType() != com.google.android.gms.cast.MediaInfo.STREAM_TYPE_LIVE
+                    && remote.getMediaStatus().isMediaCommandSupported(com.google.android.gms.cast.MediaStatus.COMMAND_SEEK)) {
+                labels.add("رجوع 10 ثوانٍ");
+                actions.add(() -> AndroidCastManager.seekRemote(remote, -10000));
+                labels.add("تقديم 10 ثوانٍ");
+                actions.add(() -> AndroidCastManager.seekRemote(remote, 10000));
+            }
+            labels.add("إيقاف البث على الشاشة");
+            actions.add(() -> {
+                AndroidCastManager.disconnectCast(getApplicationContext());
+                restoreLocalPlayback();
+            });
+            new AlertDialog.Builder(this).setTitle("التحكم في الشاشة")
+                .setItems(labels.toArray(new String[0]), (dialog, which) -> actions.get(which).run())
+                .setNeutralButton("شاشة أخرى", (dialog, which) -> discoverCastDevices())
+                .setNegativeButton("إغلاق", null).show();
+            return;
+        }
+        discoverCastDevices();
+    }
+
+    private void showDlnaControls() {
+        String target = dlnaTarget;
+        List<String> labels = new ArrayList<>(java.util.Arrays.asList("تشغيل", "إيقاف مؤقت"));
+        List<String> commands = new ArrayList<>(java.util.Arrays.asList("play", "pause"));
+        if (dlnaCanSeek) {
+            labels.add("رجوع 10 ثوانٍ"); commands.add("back");
+            labels.add("تقديم 10 ثوانٍ"); commands.add("forward");
+        }
+        labels.add("إيقاف البث"); commands.add("stop");
+        new AlertDialog.Builder(this).setTitle("التحكم في الشاشة")
+            .setItems(labels.toArray(new String[0]), (dialog, which) -> castExecutor.execute(() -> {
+                String command = commands.get(which);
+                try {
+                    AndroidCastManager.controlDlna(target, command);
+                    if ("stop".equals(command)) runOnUiThread(() -> {
+                        dlnaTarget = null;
+                        restoreLocalPlayback();
+                    });
+                } catch (Exception unsupported) {
+                    runOnUiThread(() -> Toast.makeText(this, "الشاشة لم تستجب للأمر أو لا تدعمه", Toast.LENGTH_SHORT).show());
+                }
+            }))
+            .setNeutralButton("شاشة أخرى", (dialog, which) -> discoverCastDevices())
+            .setNegativeButton("إغلاق", null).show();
+    }
+
+    private void discoverCastDevices() {
         Toast.makeText(this, "جاري البحث عن الشاشات على نفس الواي فاي...", Toast.LENGTH_SHORT).show();
 
         castExecutor.execute(() -> {
@@ -442,17 +581,47 @@ public class NativePlayerActivity extends AppCompatActivity {
                         if (which < devices.size()) {
                             AndroidCastManager.TvDevice chosen = devices.get(which);
                             Toast.makeText(this, "جاري الإرسال إلى " + chosen.name + "...", Toast.LENGTH_SHORT).show();
+                            long position = player == null || "live".equals(currentKind) ? 0 : player.getCurrentPosition();
+                            savePlaybackProgress();
+                            castInProgress = true;
+                            castPosition = position;
+                            if (player != null) {
+                                if (!castPreviewing) localVolumeBeforeCast = player.getVolume();
+                                player.stop();
+                            }
+                            castPreviewing = false;
+                            castPreviewButton.setVisibility(View.GONE);
                             castExecutor.execute(() -> AndroidCastManager.castToDevice(
                                 getApplicationContext(),
                                 chosen.type,
                                 chosen.controlUrl,
                                 currentUrl,
                                 currentTitle,
-                                (ok, msg) -> runOnUiThread(() -> Toast.makeText(
-                                    NativePlayerActivity.this,
-                                    ok ? msg : ("تعذر الإرسال: " + msg),
-                                    Toast.LENGTH_LONG
-                                ).show())
+                                currentKind,
+                                currentUserAgent,
+                                position,
+                                (ok, msg) -> runOnUiThread(() -> {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    castInProgress = false;
+                                    if (ok) {
+                                        castPreviewButton.setText("عرض هنا");
+                                        castPreviewButton.setVisibility(View.VISIBLE);
+                                        playerView.showController();
+                                        dlnaTarget = "dlna".equals(chosen.type) ? chosen.controlUrl : null;
+                                        dlnaCanSeek = false;
+                                        String target = dlnaTarget;
+                                        if (target != null && !"live".equals(currentKind)) {
+                                            castExecutor.execute(() -> {
+                                                boolean supportsSeek = AndroidCastManager.supportsDlnaSeek(target);
+                                                runOnUiThread(() -> {
+                                                    if (target.equals(dlnaTarget)) dlnaCanSeek = supportsSeek;
+                                                });
+                                            });
+                                        }
+                                    }
+                                    if (!ok) restoreLocalPlayback();
+                                    Toast.makeText(NativePlayerActivity.this, msg, Toast.LENGTH_LONG).show();
+                                })
                             ));
                         } else {
                             AndroidCastManager.disconnectCast(getApplicationContext());
@@ -520,8 +689,24 @@ public class NativePlayerActivity extends AppCompatActivity {
         }
     }
 
+    private void savePlaybackProgress() {
+        if (channelId == null || player == null || "live".equals(currentKind) || player.getDuration() <= 0) return;
+        Intent result = new Intent();
+        result.putExtra(EXTRA_CHANNEL_ID, channelId);
+        result.putExtra(EXTRA_POSITION, player.getCurrentPosition());
+        result.putExtra(EXTRA_DURATION, player.getDuration());
+        setResult(RESULT_OK, result);
+    }
+
+    @Override
+    public void finish() {
+        savePlaybackProgress();
+        super.finish();
+    }
+
     @Override
     protected void onPause() {
+        savePlaybackProgress();
         super.onPause();
         // Do NOT pause playback when transitioning into Picture-in-Picture mode!
         if (!isInPipModeNow() && player != null) {

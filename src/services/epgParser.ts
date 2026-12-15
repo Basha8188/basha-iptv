@@ -7,17 +7,19 @@ function parseXmltvDate(raw: string): number {
   const m = raw.match(
     /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\s*([+-]\d{4})?/
   );
-  if (!m) return Date.now();
+  if (!m) return NaN;
   const [, y, mo, d, h, mi, s, tz] = m;
   const isoTz = tz ? `${tz.slice(0, 3)}:${tz.slice(3)}` : 'Z';
   const iso = `${y}-${mo}-${d}T${h}:${mi}:${s}${isoTz}`;
-  const t = Date.parse(iso);
-  return Number.isNaN(t) ? Date.now() : t;
+  return Date.parse(iso);
 }
 
 export function parseXmltv(xmlText: string): EpgProgram[] {
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'text/xml');
+  if (doc.querySelector('parsererror') || doc.documentElement.localName !== 'tv') {
+    throw new Error('ملف XMLTV غير صالح.');
+  }
   const nodes = doc.getElementsByTagName('programme');
   const programs: EpgProgram[] = [];
 
@@ -34,7 +36,7 @@ export function parseXmltv(xmlText: string): EpgProgram[] {
 
     const start = parseXmltvDate(startRaw);
     const end = parseXmltvDate(stopRaw);
-    if (end < minWindow || start > maxWindow) continue;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end < minWindow || start > maxWindow) continue;
 
     const title =
       node.getElementsByTagName('title')[0]?.textContent?.trim() || 'Program';

@@ -1,15 +1,21 @@
-const dgram = require('node:dgram');
+const { multicastSearch } = require('./lanDiscovery.cjs');
 const http = require('node:http');
 const https = require('node:https');
 
-function fetchText(urlStr, timeoutMs = 2500) {
+function fetchText(urlStr, timeoutMs = 2500, localAddress) {
   return new Promise((resolve, reject) => {
     try {
       const u = new URL(urlStr);
       const client = u.protocol === 'https:' ? https : http;
-      const req = client.get(u, { timeout: timeoutMs }, (res) => {
+      const req = client.get(u, { timeout: timeoutMs, localAddress }, (res) => {
+        if (res.statusCode !== 200) { res.resume(); reject(new Error('Invalid DLNA description response')); return; }
         let data = '';
-        res.on('data', (c) => (data += c));
+        res.setEncoding('utf8');
+        res.on('data', chunk => {
+          data += chunk;
+          if (data.length > 256 * 1024) req.destroy(new Error('DLNA description too large'));
+        });
+        res.on('error', reject);
         res.on('end', () => resolve(data));
       });
       req.on('error', reject);
@@ -24,101 +30,82 @@ function fetchText(urlStr, timeoutMs = 2500) {
 }
 
 function xmlTag(xml, tag) {
-  const m = xml.match(new RegExp(`<${tag}[^>]*>([^<]+)</${tag}>`, 'i'));
-  return m ? m[1].trim() : '';
+  const name = '(?:[\\w.-]+:)?' + tag;
+  return xml.match(new RegExp('<' + name + '(?:\\s[^>]*)?>([^<]+)</' + name + '\\s*>', 'i'))?.[1].trim() || '';
 }
 
-function findAvTransportControlUrl(xml, baseUrl) {
-  const serviceBlocks = xml.match(/<service>[\s\S]*?<\/service>/gi) || [];
-  for (const block of serviceBlocks) {
-    if (/AVTransport/i.test(block)) {
-      const ctrl = xmlTag(block, 'controlURL');
-      if (ctrl) {
-        try {
-          return new URL(ctrl, baseUrl).toString();
-        } catch {
-          return ctrl;
-        }
-      }
-    }
+function readRendererDescription(xml, location) {
+  const base = new URL(location);
+  const announcedBase = xmlTag(xml, 'URLBase');
+  if (announcedBase) {
+    const candidate = new URL(announcedBase, base);
+    if (candidate.origin === base.origin) base.pathname = candidate.pathname;
+  }
+  const services = xml.match(/<(?:[\w.-]+:)?service(?:\s[^>]*)?>[\s\S]*?<\/(?:[\w.-]+:)?service\s*>/gi) || [];
+  for (const service of services) {
+    if (!/^urn:schemas-upnp-org:service:AVTransport:\d+$/i.test(xmlTag(service, 'serviceType'))) continue;
+    const control = xmlTag(service, 'controlURL').replaceAll('&amp;', '&');
+    if (!control) continue;
+    const url = new URL(control, base);
+    if (url.hostname !== base.hostname || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) continue;
+    return {
+      controlUrl: url.href,
+      name: xmlTag(xml, 'friendlyName').replaceAll('&amp;', '&') || 'Smart TV',
+      manufacturer: xmlTag(xml, 'manufacturer') || 'DLNA',
+    };
   }
   return null;
 }
 
-/**
- * Discovers DLNA / UPnP Smart TVs (Samsung, LG, Sony, Android TV, Hisense, etc.) on the local Wi-Fi.
- */
-function discoverDlnaDevices(timeoutMs = 2600) {
-  return new Promise((resolve) => {
-    const locations = new Set();
-    const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+function readSsdpLocation(packet, remoteAddress) {
+  const location = packet.toString('utf8').match(/^location:[ \t]*(\S+)/im)?.[1];
+  if (!location) return null;
+  try {
+    const url = new URL(location);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+    if (url.hostname !== remoteAddress) {
+      if (/^[0-9.]+$/.test(url.hostname) || url.hostname.startsWith('[')) return null;
+      url.hostname = remoteAddress;
+    }
+    return url.href;
+  } catch {
+    return null;
+  }
+}
 
-    const searchPayloads = [
-      'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: urn:schemas-upnp-org:service:AVTransport:1\r\n\r\n',
-      'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n',
-    ];
+async function discoverDlnaDevices(timeoutMs = 3600) {
+  const locations = new Map();
+  const targets = [
+    'urn:schemas-upnp-org:device:MediaRenderer:1',
+    'urn:schemas-upnp-org:service:AVTransport:1',
+    'ssdp:all',
+  ];
+  const packets = targets.map(target => Buffer.from([
+    'M-SEARCH * HTTP/1.1', 'HOST: 239.255.255.250:1900', 'MAN: "ssdp:discover"', 'MX: 2',
+    'ST: ' + target, '', '',
+  ].join('\r\n')));
 
-    socket.on('message', (msg) => {
-      const text = msg.toString('utf8');
-      const locMatch = text.match(/LOCATION:\s*(http[^\r\n]+)/i);
-      if (locMatch && locMatch[1]) {
-        locations.add(locMatch[1].trim());
+  await multicastSearch({
+    group: '239.255.255.250', port: 1900, packets, timeoutMs,
+    onReply(packet, remote, localAddress) {
+      const location = readSsdpLocation(packet, remote.address);
+      if (location && !locations.has(location) && locations.size < 32) {
+        locations.set(location, { host: remote.address, localAddress });
       }
-    });
-
-    socket.on('error', () => {
-      try {
-        socket.close();
-      } catch {}
-      resolve([]);
-    });
-
-    socket.bind(() => {
-      try {
-        for (const payload of searchPayloads) {
-          const buf = Buffer.from(payload);
-          socket.send(buf, 0, buf.length, 1900, '239.255.255.250');
-        }
-      } catch {}
-
-      setTimeout(async () => {
-        try {
-          socket.close();
-        } catch {}
-
-        const devices = [];
-        const seenCtrl = new Set();
-
-        await Promise.all(
-          Array.from(locations).map(async (loc) => {
-            try {
-              const xml = await fetchText(loc, 2000);
-              const controlUrl = findAvTransportControlUrl(xml, loc);
-              if (!controlUrl || seenCtrl.has(controlUrl)) return;
-              seenCtrl.add(controlUrl);
-
-              const name = xmlTag(xml, 'friendlyName') || 'Smart TV';
-              const manufacturer = xmlTag(xml, 'manufacturer') || 'DLNA TV';
-              const host = new URL(loc).hostname;
-
-              devices.push({
-                id: controlUrl,
-                name,
-                manufacturer,
-                host,
-                controlUrl,
-                type: 'dlna',
-              });
-            } catch {
-              // ignore unreachable descriptor
-            }
-          })
-        );
-
-        resolve(devices);
-      }, timeoutMs);
-    });
+    },
   });
+
+  const replies = await Promise.all([...locations].map(async ([location, device]) => {
+    try {
+      const address = device.localAddress === '0.0.0.0' ? undefined : device.localAddress;
+      const xml = await fetchText(location, 2000, address);
+      const renderer = readRendererDescription(xml, location);
+      return renderer && { ...device, ...renderer, type: 'dlna', id: renderer.controlUrl };
+    } catch {
+      return null;
+    }
+  }));
+  return [...new Map(replies.filter(Boolean).map(device => [device.id, device])).values()];
 }
 
 function escapeXml(str) {
@@ -173,11 +160,11 @@ function soapPost(controlUrl, action, bodyXml) {
   });
 }
 
-async function castUrlToDlna(controlUrl, streamUrl, title) {
+async function castUrlToDlna(controlUrl, streamUrl, title, mime) {
   const safeTitle = escapeXml(title || 'Basha IPTV');
   const safeUrl = escapeXml(streamUrl);
   const didl = escapeXml(
-    `<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>${safeTitle}</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:video/mp4:*">${safeUrl}</res></item></DIDL-Lite>`
+    `<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>${safeTitle}</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:${mime}:*">${safeUrl}</res></item></DIDL-Lite>`
   );
 
   await soapPost(
@@ -195,4 +182,34 @@ async function castUrlToDlna(controlUrl, streamUrl, title) {
   return { ok: true };
 }
 
-module.exports = { discoverDlnaDevices, castUrlToDlna };
+async function avAction(controlUrl, action, args = '') {
+  return soapPost(controlUrl, action,
+    `<u:${action} xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID>${args}</u:${action}>`);
+}
+
+async function supportsDlnaSeek(controlUrl) {
+  try {
+    const status = await avAction(controlUrl, 'GetCurrentTransportActions');
+    return /(?:^|[\s,])Seek(?:$|[\s,])/i.test(xmlTag(status, 'Actions') || '');
+  } catch {
+    return false;
+  }
+}
+
+async function controlDlna(controlUrl, command) {
+  if (command === 'play') await avAction(controlUrl, 'Play', '<Speed>1</Speed>');
+  else if (command === 'pause') await avAction(controlUrl, 'Pause');
+  else if (command === 'stop') await avAction(controlUrl, 'Stop');
+  else if (command === 'back' || command === 'forward') {
+    const position = xmlTag(await avAction(controlUrl, 'GetPositionInfo'), 'RelTime');
+    if (!/^\d+:\d{2}:\d{2}(?:\.\d+)?$/.test(position || '')) throw new Error('الشاشة لا تدعم التقديم أو الرجوع');
+    const [h, m, s] = position.split(':').map(Number);
+    const time = Math.max(0, Math.floor(h * 3600 + m * 60 + s) + (command === 'back' ? -10 : 10));
+    const target = [Math.floor(time / 3600), Math.floor(time / 60) % 60, time % 60]
+      .map(v => String(v).padStart(2, '0')).join(':');
+    await avAction(controlUrl, 'Seek', `<Unit>REL_TIME</Unit><Target>${target}</Target>`);
+  } else throw new Error('أمر غير مدعوم');
+  return { ok: true };
+}
+
+module.exports = { discoverDlnaDevices, castUrlToDlna, controlDlna, supportsDlnaSeek, readRendererDescription, readSsdpLocation };

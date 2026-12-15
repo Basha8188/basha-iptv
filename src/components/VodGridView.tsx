@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Film,
   Clapperboard,
@@ -12,6 +12,7 @@ import {
 import { db, normalizeSearchText } from '../db/database';
 import { useAppStore } from '../store/useAppStore';
 import { fetchXtreamSeriesEpisodes } from '../services/xtreamClient';
+import { browseVod, getVodPage } from '../services/vodBrowse';
 import type { ChannelItem, SeriesEpisode } from '../types/iptv';
 
 interface VodGridViewProps {
@@ -23,51 +24,62 @@ export const VodGridView: React.FC<VodGridViewProps> = ({ kind }) => {
   const playlists = useAppStore((s) => s.playlists);
   const settings = useAppStore((s) => s.settings);
   const globalSearch = useAppStore((s) => s.globalSearch);
+  const setGlobalSearch = useAppStore((s) => s.setGlobalSearch);
   const favoriteIds = useAppStore((s) => s.favoriteIds);
   const toggleFavorite = useAppStore((s) => s.toggleFavorite);
   const playChannel = useAppStore((s) => s.playChannel);
   const history = useAppStore((s) => s.history);
 
   const [items, setItems] = useState<ChannelItem[]>([]);
-  const [selectedGroup, setSelectedGroup] = useState('ALL');
+  const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
+  const [loadingItems, setLoadingItems] = useState(false);
   const [selectedItem, setSelectedItem] = useState<ChannelItem | null>(null);
+  const [page, setPage] = useState(1);
+  const catalogRef = useRef<HTMLElement>(null);
+  const episodeRequest = useRef(0);
   const [episodes, setEpisodes] = useState<SeriesEpisode[]>([]);
   const [loadingEpisodes, setLoadingEpisodes] = useState(false);
 
   useEffect(() => {
-    if (!activePlaylistId) return;
-    db.channels
-      .where('[playlistId+kind]')
-      .equals([activePlaylistId, kind])
-      .toArray()
-      .then((res) => {
-        setItems(res);
-        setSelectedGroup('ALL');
-      });
-  }, [activePlaylistId, kind]);
-
-  const groups = useMemo(() => {
-    const s = new Set<string>();
-    for (const i of items) s.add(i.group);
-    return Array.from(s);
-  }, [items]);
+    setSelectedGroup(null);
+    setPage(1);
+    setItems([]);
+    if (!activePlaylistId) {
+      setLoadingItems(false);
+      return;
+    }
+    let current = true;
+    setLoadingItems(true);
+    db.channels.where('[playlistId+kind]').equals([activePlaylistId, kind]).toArray().then(
+      (result) => { if (current) setItems(result); },
+      () => { if (current) useAppStore.getState().showToast('تعذر تحميل المكتبة.'); },
+    ).finally(() => { if (current) setLoadingItems(false); });
+    return () => { current = false; };
+  }, [activePlaylistId, kind, playlists]);
 
   const normalizedQuery = useMemo(() => normalizeSearchText(globalSearch), [globalSearch]);
+  const { groups, matching, totalMatches } = useMemo(
+    () => browseVod(items, selectedGroup, normalizedQuery),
+    [items, selectedGroup, normalizedQuery],
+  );
+  const { pageNumber, totalPages, start, end, visible } = getVodPage(matching, page);
+  const format = (count: number) => count.toLocaleString(settings.language === 'ar' ? 'ar-EG' : 'en');
 
-  const filtered = useMemo(() => {
-    return items.filter((item) => {
-      if (selectedGroup !== 'ALL' && item.group !== selectedGroup) return false;
-      if (normalizedQuery && !item.normalizedName.includes(normalizedQuery)) return false;
-      return true;
-    });
-  }, [items, selectedGroup, normalizedQuery]);
+  const selectPage = (next: number) => {
+    setPage(next);
+    requestAnimationFrame(() => catalogRef.current?.scrollIntoView({ block: 'start' }));
+  };
 
   const continueWatching = useMemo(
     () => history.filter((h) => h.kind === kind && h.position > 5).slice(0, 6),
     [history, kind]
   );
 
+  useEffect(() => setPage(1), [selectedGroup, normalizedQuery]);
+
   const openDetails = async (item: ChannelItem) => {
+    const request = ++episodeRequest.current;
+    setLoadingEpisodes(false);
     setSelectedItem(item);
     setEpisodes([]);
     if (item.kind !== 'series') return;
@@ -90,11 +102,11 @@ export const VodGridView: React.FC<VodGridViewProps> = ({ kind }) => {
           useProxy: settings.useProxy,
           userAgent: settings.customUserAgent,
         });
-        setEpisodes(eps);
+        if (request === episodeRequest.current) setEpisodes(eps);
       } catch {
-        setEpisodes([]);
+        if (request === episodeRequest.current) setEpisodes([]);
       } finally {
-        setLoadingEpisodes(false);
+        if (request === episodeRequest.current) setLoadingEpisodes(false);
       }
     } else if (item.url) {
       setEpisodes([
@@ -110,10 +122,65 @@ export const VodGridView: React.FC<VodGridViewProps> = ({ kind }) => {
     }
   };
 
-  const featured = filtered[0];
+  const featured = pageNumber === 1 && selectedGroup === null ? matching[0] : undefined;
+  const pagination = !loadingItems && totalPages > 1 && (
+    <nav aria-label="صفحات المكتبة" className="flex flex-wrap items-center justify-center gap-2 pb-4 text-sm">
+      <button onClick={() => selectPage(pageNumber - 1)} disabled={pageNumber <= 1}
+        className="rounded-lg bg-white/10 px-3 py-2 disabled:opacity-40">السابقة</button>
+      <label className="flex items-center gap-2 text-slate-300">
+        صفحة
+        <select aria-label="صفحة المكتبة" value={pageNumber} onChange={event => selectPage(Number(event.target.value))}
+          className="rounded-lg border border-white/15 bg-slate-900 px-3 py-2 text-white">
+          {Array.from({ length: totalPages }, (_, index) => (
+            <option key={index + 1} value={index + 1}>{format(index + 1)}</option>
+          ))}
+        </select>
+        من {format(totalPages)}
+      </label>
+      <button onClick={() => selectPage(pageNumber + 1)} disabled={pageNumber >= totalPages}
+        className="rounded-lg bg-white/10 px-3 py-2 disabled:opacity-40">التالية</button>
+    </nav>
+  );
 
   return (
     <div className="h-full overflow-y-auto p-3 sm:p-5 space-y-6">
+      <section ref={catalogRef} aria-label="تصفية المكتبة"
+        className="rounded-2xl border border-white/10 bg-white/[0.03] p-3 sm:p-4 space-y-3">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <label className="flex min-w-0 w-full flex-col gap-1 sm:w-72">
+            <span className="text-xs font-semibold text-slate-300">التصنيف</span>
+            <select
+              value={selectedGroup === null ? '' : JSON.stringify(selectedGroup)}
+              onChange={event => setSelectedGroup(event.target.value ? JSON.parse(event.target.value) : null)}
+              className="w-full rounded-xl border border-white/15 bg-slate-900 px-3 py-2 text-sm text-white"
+            >
+              <option value="">{normalizedQuery ? `كل التصنيفات (${format(totalMatches)} من ${format(items.length)})` : `كل التصنيفات (${format(items.length)})`}</option>
+              {groups.map(group => (
+                <option key={group.name} value={JSON.stringify(group.name)}>
+                  {group.name || 'بلا تصنيف'} ({normalizedQuery ? `${format(group.matches)} من ` : ''}{format(group.total)})
+                </option>
+              ))}
+            </select>
+          </label>
+          <p role="status" className="text-sm tabular-nums text-slate-300">
+            {loadingItems ? 'جاري تحميل المكتبة…' : matching.length > 0
+              ? `عرض ${format(start + 1)}–${format(end)} من ${format(matching.length)} ${normalizedQuery ? 'نتيجة' : kind === 'movie' ? 'فيلم' : 'مسلسل'}`
+              : normalizedQuery ? '٠ نتائج' : '٠ عناصر'}
+          </p>
+        </div>
+        {normalizedQuery && (
+          <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-3">
+            <span className="text-sm text-slate-300">البحث الحالي</span>
+            <span className="max-w-full break-words rounded-full bg-violet-500/20 px-3 py-1 text-sm text-violet-100">{globalSearch.trim()}</span>
+            <button type="button" onClick={() => setGlobalSearch('')}
+              className="rounded-lg bg-white/10 px-3 py-1.5 text-sm text-white hover:bg-white/20">
+              مسح البحث
+            </button>
+          </div>
+        )}
+        {pagination}
+      </section>
+
       {/* Featured Cinema Hero Banner */}
       {featured && !normalizedQuery && (
         <div className="relative rounded-3xl overflow-hidden min-h-[220px] sm:min-h-[270px] border border-white/10 flex items-end p-5 sm:p-7">
@@ -164,7 +231,7 @@ export const VodGridView: React.FC<VodGridViewProps> = ({ kind }) => {
       )}
 
       {/* Continue Watching Row */}
-      {continueWatching.length > 0 && (
+      {pageNumber === 1 && selectedGroup === null && !normalizedQuery && continueWatching.length > 0 && (
         <div className="space-y-2.5">
           <h2 className="text-sm font-extrabold text-white flex items-center gap-2">
             <Clock className="w-4 h-4 text-violet-400" />
@@ -213,46 +280,23 @@ export const VodGridView: React.FC<VodGridViewProps> = ({ kind }) => {
         </div>
       )}
 
-      {/* Category Filter Pills */}
-      <div className="flex items-center gap-2 overflow-x-auto pb-1">
-        <button
-          onClick={() => setSelectedGroup('ALL')}
-          className={`shrink-0 px-3.5 py-1.5 rounded-full text-xs font-bold transition ${
-            selectedGroup === 'ALL'
-              ? 'bg-violet-600 text-white'
-              : 'bg-white/5 hover:bg-white/10 text-slate-300'
-          }`}
-        >
-          الكل ({items.length})
-        </button>
-        {groups.map((g) => (
-          <button
-            key={g}
-            onClick={() => setSelectedGroup(g)}
-            className={`shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold transition ${
-              selectedGroup === g
-                ? 'bg-violet-600 text-white'
-                : 'bg-white/5 hover:bg-white/10 text-slate-300'
-            }`}
-          >
-            {g}
-          </button>
-        ))}
-      </div>
-
       {/* Poster Grid */}
-      {filtered.length === 0 ? (
+      {loadingItems ? (
+        <div className="h-48 flex items-center justify-center" aria-hidden="true">
+          <Loader2 className="size-8 animate-spin text-violet-400" />
+        </div>
+      ) : matching.length === 0 ? (
         <div className="h-48 flex flex-col items-center justify-center text-slate-400 gap-2">
           {kind === 'movie' ? (
             <Film className="w-10 h-10 opacity-40" />
           ) : (
             <Clapperboard className="w-10 h-10 opacity-40" />
           )}
-          <p className="text-sm">لا يوجد محتوى في هذا القسم حاليًا</p>
+          <p className="text-sm">{normalizedQuery ? 'مفيش نتائج مطابقة للبحث في التصنيف ده' : 'لا يوجد محتوى في هذا القسم حاليًا'}</p>
         </div>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5">
-          {filtered.slice(0, 120).map((item) => {
+          {visible.map((item) => {
             const isFav = favoriteIds.has(item.id);
             return (
               <div
@@ -309,6 +353,8 @@ export const VodGridView: React.FC<VodGridViewProps> = ({ kind }) => {
           })}
         </div>
       )}
+
+      {pagination}
 
       {/* Details & Episodes Modal */}
       {selectedItem && (

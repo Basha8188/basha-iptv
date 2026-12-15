@@ -27,6 +27,9 @@ export class BashaIptvDatabase extends Dexie {
       history: 'channelId, playlistId, kind, updatedAt',
       epg: 'id, channelId, start, end, [channelId+start]',
     });
+    this.version(2).stores({
+      epg: 'id, playlistId, channelId, start, end, [channelId+start]',
+    });
   }
 }
 

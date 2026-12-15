@@ -36,6 +36,7 @@ export interface ChannelItem {
   name: string;
   normalizedName: string;
   group: string;
+  startPosition?: number;
   logo?: string;
   url: string;
   tvgId?: string;
@@ -67,6 +68,7 @@ export interface SeriesEpisode {
 export interface EpgProgram {
   id: string;
   channelId: string; // matches tvgId or channel name
+  playlistId?: string;
   title: string;
   description?: string;
   start: number; // epoch ms
@@ -119,6 +121,17 @@ export interface DlnaDevice {
   type: 'dlna' | 'cast';
 }
 
+export type GoogleCastCommand = 'play' | 'pause' | 'stop' | 'back' | 'forward';
+
+export interface GoogleCastStatus {
+  channelId?: string;
+  device: string;
+  title: string;
+  phase: 'BUFFERING' | 'PLAYING' | 'PAUSED' | 'IDLE';
+  canSeek: boolean;
+  position: number;
+}
+
 export interface CastPayload {
   title: string;
   url: string;
@@ -139,7 +152,7 @@ export interface PlaylistTransferPayload {
 declare global {
   interface Window {
     BashaAndroid?: {
-      openNativePlayer: (url: string, title: string, userAgent: string) => void;
+      openNativePlayer: (url: string, title: string, userAgent: string, kind: MediaKind, position: number, channelId: string) => void;
       setLandscape: (landscape: boolean) => void;
       discoverTvsAsync?: (callbackName: string) => void;
       castToDeviceAsync?: (
@@ -147,12 +160,24 @@ declare global {
         targetIdOrControlUrl: string,
         streamUrl: string,
         title: string,
+        kind: MediaKind,
+        userAgent: string,
+        position: number,
         callbackName: string
       ) => void;
       disconnectCast?: () => void;
     };
     bashaDesktop?: {
       isElectron: boolean;
+      getLegacyStorage?: () => Promise<{
+        settings?: string | null;
+        activePlaylistId?: string | null;
+        playlists?: PlaylistSource[];
+        channels?: ChannelItem[];
+        favorites?: Array<{ channelId: string; addedAt: number }>;
+        history?: WatchHistoryItem[];
+        epg?: EpgProgram[];
+      } | null>;
       getDeviceInfo: () => Promise<{
         isElectron: boolean;
         hostname: string;
@@ -160,16 +185,23 @@ declare global {
         castPort: number;
         platform: string;
       }>;
+      armReceiver?: () => Promise<{ code: string; ip: string; castPort: number }>;
+      acknowledgePlaylist?: (id: string, ok: boolean) => Promise<void>;
       toggleFullscreen: () => Promise<boolean>;
       setFullscreen?: (flag: boolean) => Promise<boolean>;
       minimizeWindow?: () => Promise<void>;
       closeWindow?: () => Promise<void>;
       setAlwaysOnTop: (flag: boolean) => Promise<boolean>;
       discoverTvs?: () => Promise<DlnaDevice[]>;
-      castToDlna?: (payload: { controlUrl: string; url: string; title: string }) => Promise<{ ok: boolean }>;
-      openChromeCast?: (payload: { url: string; title: string }) => Promise<{ ok: boolean; url: string }>;
+      getStalkerJson?: (options: { url: string; mac: string; token?: string; userAgent?: string }) => Promise<unknown>;
+      castToDlna?: (payload: CastPayload & { controlUrl: string; userAgent?: string }) => Promise<{ ok: boolean; canSeek: boolean }>;
+      controlDlna?: (payload: { controlUrl: string; command: 'play' | 'pause' | 'stop' | 'back' | 'forward' }) => Promise<{ ok: boolean }>;
+      castToGoogle?: (payload: CastPayload & { userAgent?: string; deviceId: string; channelId: string }) => Promise<GoogleCastStatus>;
+      controlGoogleCast?: (command: GoogleCastCommand) => Promise<GoogleCastStatus | null>;
+      getGoogleCastStatus?: () => Promise<GoogleCastStatus | null>;
+      onGoogleCastStatus?: (callback: (status: GoogleCastStatus | null) => void) => () => void;
       onCastReceived: (cb: (payload: CastPayload) => void) => () => void;
-      onPlaylistReceived?: (cb: (payload: PlaylistTransferPayload) => void) => () => void;
+      onPlaylistReceived?: (cb: (payload: PlaylistTransferPayload, id: string) => void) => () => void;
     };
     chrome?: {
       cast?: unknown;

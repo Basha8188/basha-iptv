@@ -13,6 +13,8 @@ import com.google.android.gms.cast.CastMediaControlIntent;
 import com.google.android.gms.cast.MediaInfo;
 import com.google.android.gms.cast.MediaLoadRequestData;
 import com.google.android.gms.cast.MediaMetadata;
+import com.google.android.gms.cast.MediaStatus;
+import com.google.android.gms.cast.MediaSeekOptions;
 import com.google.android.gms.cast.framework.CastContext;
 import com.google.android.gms.cast.framework.CastSession;
 import com.google.android.gms.cast.framework.SessionManager;
@@ -187,17 +189,31 @@ public class AndroidCastManager {
         String targetIdOrControlUrl,
         String streamUrl,
         String title,
+        String kind,
+        String userAgent,
+        long position,
         CastCallback callback
     ) {
-        if ("cast".equalsIgnoreCase(type)) {
-            castToGoogleCast(context.getApplicationContext(), targetIdOrControlUrl, streamUrl, title, callback);
-        } else {
-            try {
-                castToDlna(targetIdOrControlUrl, streamUrl, title);
-                callback.onResult(true, "تم إرسال البث للشاشة بنجاح!");
-            } catch (Exception e) {
-                callback.onResult(false, e.getMessage() != null ? e.getMessage() : "تعذر الاتصال بالشاشة");
+        try {
+            boolean live = "live".equals(kind);
+            String mime = guessMimeType(streamUrl, live);
+            if ("cast".equalsIgnoreCase(type) && ("video/mp2t".equals(mime) || "video/x-matroska".equals(mime))) {
+                callback.onResult(false, "صيغة البث تحتاج رابط HLS أو MP4 على Chromecast. جرّب DLNA لو الشاشة بتدعمه.");
+                return;
             }
+            NetworkInterface network = findWifiNetworkInterface();
+            InetAddress address = network == null ? null : Collections.list(network.getInetAddresses()).stream()
+                .filter(ip -> ip instanceof Inet4Address && !ip.isLoopbackAddress()).findFirst().orElse(null);
+            String receiverUrl = address == null || "application/dash+xml".equals(mime)
+                ? streamUrl : LocalIptvProxy.createCastUrl(address, streamUrl, userAgent);
+            if ("cast".equalsIgnoreCase(type)) {
+                castToGoogleCast(context.getApplicationContext(), targetIdOrControlUrl, receiverUrl, title, mime, live, position, callback);
+            } else {
+                castToDlna(targetIdOrControlUrl, receiverUrl, title, mime);
+                callback.onResult(true, "الشاشة قبلت أمر التشغيل");
+            }
+        } catch (Exception error) {
+            callback.onResult(false, "تعذر تجهيز البث للشاشة");
         }
     }
 
@@ -206,6 +222,9 @@ public class AndroidCastManager {
         String routeId,
         String streamUrl,
         String title,
+        String mime,
+        boolean live,
+        long position,
         CastCallback callback
     ) {
         MAIN_HANDLER.post(() -> {
@@ -228,7 +247,7 @@ public class AndroidCastManager {
 
                 CastSession existing = sessionManager.getCurrentCastSession();
                 if (existing != null && existing.isConnected() && router.getSelectedRoute().getId().equals(routeId)) {
-                    loadMediaOnCastSession(existing, streamUrl, title, callback);
+                    loadMediaOnCastSession(existing, streamUrl, title, mime, live, position, callback);
                     return;
                 }
 
@@ -249,7 +268,7 @@ public class AndroidCastManager {
                         if (finished.compareAndSet(false, true)) {
                             MAIN_HANDLER.removeCallbacks(timeoutTask);
                             sessionManager.removeSessionManagerListener(this, CastSession.class);
-                            loadMediaOnCastSession(session, streamUrl, title, callback);
+                            loadMediaOnCastSession(session, streamUrl, title, mime, live, position, callback);
                         }
                     }
                     @Override public void onSessionStartFailed(@NonNull CastSession s, int error) {
@@ -266,7 +285,7 @@ public class AndroidCastManager {
                         if (finished.compareAndSet(false, true)) {
                             MAIN_HANDLER.removeCallbacks(timeoutTask);
                             sessionManager.removeSessionManagerListener(this, CastSession.class);
-                            loadMediaOnCastSession(session, streamUrl, title, callback);
+                            loadMediaOnCastSession(session, streamUrl, title, mime, live, position, callback);
                         }
                     }
                     @Override public void onSessionResumeFailed(@NonNull CastSession s, int error) {}
@@ -285,6 +304,9 @@ public class AndroidCastManager {
         CastSession session,
         String streamUrl,
         String title,
+        String mime,
+        boolean live,
+        long position,
         CastCallback callback
     ) {
         try {
@@ -296,24 +318,95 @@ public class AndroidCastManager {
             MediaMetadata metadata = new MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE);
             metadata.putString(MediaMetadata.KEY_TITLE, (title != null && !title.isEmpty()) ? title : "Basha IPTV");
 
-            String mime = guessCastMimeType(streamUrl);
-            boolean isLive = streamUrl != null && (streamUrl.toLowerCase().contains(".m3u8") || streamUrl.toLowerCase().endsWith(".ts"));
             MediaInfo mediaInfo = new MediaInfo.Builder(streamUrl)
-                .setStreamType(isLive ? MediaInfo.STREAM_TYPE_LIVE : MediaInfo.STREAM_TYPE_BUFFERED)
+                .setStreamType(live ? MediaInfo.STREAM_TYPE_LIVE : MediaInfo.STREAM_TYPE_BUFFERED)
                 .setContentType(mime)
                 .setMetadata(metadata)
                 .build();
 
-            MediaLoadRequestData req = new MediaLoadRequestData.Builder()
+            MediaLoadRequestData.Builder request = new MediaLoadRequestData.Builder()
                 .setMediaInfo(mediaInfo)
-                .setAutoplay(true)
-                .build();
+                .setAutoplay(true);
+            if (!live && position > 0) request.setCurrentTime(position);
 
-            client.load(req);
-            callback.onResult(true, "تم تشغيل \"" + title + "\" على الشاشة بنجاح!");
+            AtomicBoolean finished = new AtomicBoolean(false);
+            Runnable timeout = () -> completeLoad(client, finished, false,
+                "الشاشة اتصلت لكن الفيديو ما بدأش. تحقق من صيغة البث واتصال الشاشة بالشبكة.", callback);
+            RemoteMediaClient.Callback listener = new RemoteMediaClient.Callback() {
+                @Override public void onStatusUpdated() {
+                    MediaInfo current = client.getMediaInfo();
+                    if (current == null || !streamUrl.equals(current.getContentId())) return;
+                    if (client.getPlayerState() == MediaStatus.PLAYER_STATE_PLAYING) {
+                        completeLoad(client, finished, true, "بدأ التشغيل على الشاشة", callback);
+                    } else if (client.getPlayerState() == MediaStatus.PLAYER_STATE_IDLE
+                            && client.getIdleReason() == MediaStatus.IDLE_REASON_ERROR) {
+                        completeLoad(client, finished, false, "الشاشة لم تتمكن من قراءة الفيديو", callback);
+                    }
+                }
+            };
+            if (castLoads.containsKey(client)) {
+                callback.onResult(false, "جاري تحميل بث آخر على الشاشة");
+                return;
+            }
+            castLoads.put(client, listener);
+            client.registerCallback(listener);
+            MAIN_HANDLER.postDelayed(timeout, 18000);
+            client.load(request.build()).setResultCallback(result -> {
+                if (!result.getStatus().isSuccess()) {
+                    completeLoad(client, finished, false,
+                        "الشاشة رفضت تحميل الفيديو (كود " + result.getStatus().getStatusCode() + ")", callback);
+                } else {
+                    listener.onStatusUpdated();
+                }
+            });
         } catch (Throwable e) {
             callback.onResult(false, "تعذر تحميل البث على الشاشة: " + e.getMessage());
         }
+    }
+
+    private static final Map<RemoteMediaClient, RemoteMediaClient.Callback> castLoads = new java.util.WeakHashMap<>();
+
+    private static void completeLoad(RemoteMediaClient client, AtomicBoolean finished, boolean ok, String message, CastCallback callback) {
+        if (!finished.compareAndSet(false, true)) return;
+        RemoteMediaClient.Callback listener = castLoads.remove(client);
+        if (listener != null) client.unregisterCallback(listener);
+        callback.onResult(ok, message);
+    }
+
+    public static RemoteMediaClient activeClient(Context context) {
+        try {
+            CastSession session = CastContext.getSharedInstance(context.getApplicationContext())
+                .getSessionManager().getCurrentCastSession();
+            return session != null && session.isConnected() ? session.getRemoteMediaClient() : null;
+        } catch (Exception unavailable) {
+            return null;
+        }
+    }
+
+    public static void toggleRemote(RemoteMediaClient client) {
+        if (!client.isPaused()) {
+            client.pause();
+            return;
+        }
+        MediaInfo media = client.getMediaInfo();
+        MediaStatus status = client.getMediaStatus();
+        if (media != null && media.getStreamType() == MediaInfo.STREAM_TYPE_LIVE && status != null
+                && status.isMediaCommandSupported(MediaStatus.COMMAND_SEEK)) {
+            client.seek(new MediaSeekOptions.Builder().setIsSeekToInfinite(true)
+                .setResumeState(MediaSeekOptions.RESUME_STATE_PLAY).build());
+            return;
+        }
+        client.play();
+    }
+
+    public static void seekRemote(RemoteMediaClient client, long delta) {
+        MediaStatus status = client.getMediaStatus();
+        MediaInfo media = client.getMediaInfo();
+        if (status == null || media == null || media.getStreamType() == MediaInfo.STREAM_TYPE_LIVE
+                || !status.isMediaCommandSupported(MediaStatus.COMMAND_SEEK)) return;
+        long max = client.getStreamDuration();
+        long position = Math.max(0, client.getApproximateStreamPosition() + delta);
+        client.seek(new MediaSeekOptions.Builder().setPosition(max > 0 ? Math.min(max, position) : position).build());
     }
 
     public static void disconnectCast(Context context) {
@@ -511,10 +604,9 @@ public class AndroidCastManager {
         return null;
     }
 
-    public static void castToDlna(String controlUrl, String streamUrl, String title) throws Exception {
+    private static void castToDlna(String controlUrl, String streamUrl, String title, String mime) throws Exception {
         String safeTitle = escapeXml(title != null && !title.isEmpty() ? title : "Basha IPTV");
         String safeUrl = escapeXml(streamUrl);
-        String mime = guessMimeType(streamUrl);
 
         String didl = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" "
             + "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
@@ -551,11 +643,48 @@ public class AndroidCastManager {
         sendSoapAction(controlUrl, "\"urn:schemas-upnp-org:service:AVTransport:1#Play\"", playBody);
     }
 
-    private static void sendSoapAction(String controlUrl, String soapAction, String body) throws Exception {
+    public static boolean supportsDlnaSeek(String controlUrl) {
+        try {
+            String reply = dlnaAction(controlUrl, "GetCurrentTransportActions", "");
+            Matcher actions = Pattern.compile("<(?:[a-zA-Z0-9_]+:)?Actions>([^<]+)<").matcher(reply);
+            return actions.find() && Pattern.compile("(?:^|[\\s,])Seek(?:$|[\\s,])", Pattern.CASE_INSENSITIVE)
+                .matcher(actions.group(1)).find();
+        } catch (Exception unsupported) {
+            return false;
+        }
+    }
+
+    public static void controlDlna(String controlUrl, String command) throws Exception {
+        if ("play".equals(command)) dlnaAction(controlUrl, "Play", "<Speed>1</Speed>");
+        else if ("pause".equals(command)) dlnaAction(controlUrl, "Pause", "");
+        else if ("stop".equals(command)) dlnaAction(controlUrl, "Stop", "");
+        else if ("back".equals(command) || "forward".equals(command)) {
+            String reply = dlnaAction(controlUrl, "GetPositionInfo", "");
+            Matcher match = Pattern.compile("<(?:[a-zA-Z0-9_]+:)?RelTime>([0-9]+):([0-9]{2}):([0-9]{2})(?:\\.[0-9]+)?<").matcher(reply);
+            if (!match.find()) throw new IllegalStateException("Seeking unavailable");
+            int seconds = Integer.parseInt(match.group(1)) * 3600 + Integer.parseInt(match.group(2)) * 60
+                + Integer.parseInt(match.group(3)) + ("back".equals(command) ? -10 : 10);
+            seconds = Math.max(0, seconds);
+            String position = String.format(java.util.Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, (seconds / 60) % 60, seconds % 60);
+            dlnaAction(controlUrl, "Seek", "<Unit>REL_TIME</Unit><Target>" + position + "</Target>");
+        } else throw new IllegalArgumentException("Unknown playback command");
+    }
+
+    private static String dlnaAction(String controlUrl, String action, String arguments) throws Exception {
+        String service = "urn:schemas-upnp-org:service:AVTransport:1";
+        String body = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>"
+            + "<u:" + action + " xmlns:u=\"" + service + "\"><InstanceID>0</InstanceID>"
+            + arguments + "</u:" + action + "></s:Body></s:Envelope>";
+        return sendSoapAction(controlUrl, "\"" + service + "#" + action + "\"", body);
+    }
+
+    private static String sendSoapAction(String controlUrl, String soapAction, String body) throws Exception {
         HttpURLConnection conn = null;
         try {
             URL url = new URL(controlUrl);
+            if (!(url.getProtocol().equals("http") || url.getProtocol().equals("https"))) throw new IllegalArgumentException("Invalid control URL");
             conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(5000);
@@ -571,29 +700,21 @@ public class AndroidCastManager {
             if (code < 200 || code >= 300) {
                 throw new Exception("رفضت الشاشة أمر البث (HTTP " + code + ")");
             }
+            try (InputStream in = conn.getInputStream()) { return readStream(in); }
         } finally {
             if (conn != null) conn.disconnect();
         }
     }
 
-    private static String guessCastMimeType(String url) {
-        if (url == null) return "application/x-mpegurl";
-        String lower = url.toLowerCase();
-        if (lower.contains(".m3u8")) return "application/x-mpegurl";
-        if (lower.endsWith(".ts")) return "video/mp2t";
-        if (lower.contains(".mp4")) return "video/mp4";
-        if (lower.contains(".mkv")) return "video/x-matroska";
-        return "application/x-mpegurl";
-    }
-
-    private static String guessMimeType(String url) {
-        if (url == null) return "video/*";
-        String lower = url.toLowerCase();
-        if (lower.contains(".m3u8")) return "application/x-mpegurl";
-        if (lower.endsWith(".ts")) return "video/mp2t";
-        if (lower.contains(".mp4")) return "video/mp4";
-        if (lower.contains(".mkv")) return "video/x-matroska";
-        return "video/*";
+    private static String guessMimeType(String url, boolean live) throws Exception {
+        String path = new URL(url).getPath().toLowerCase(java.util.Locale.ROOT);
+        if (path.endsWith(".m3u8")) return "application/x-mpegurl";
+        if (path.endsWith(".mpd")) return "application/dash+xml";
+        if (path.endsWith(".ts")) return "video/mp2t";
+        if (path.endsWith(".mp4") || path.endsWith(".m4v")) return "video/mp4";
+        if (path.endsWith(".webm")) return "video/webm";
+        if (path.endsWith(".mkv")) return "video/x-matroska";
+        return live ? "application/x-mpegurl" : "video/mp4";
     }
 
     private static String escapeXml(String s) {

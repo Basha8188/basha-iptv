@@ -5,6 +5,7 @@ import { parseM3U } from '../services/m3uParser';
 import { syncXtreamPlaylist } from '../services/xtreamClient';
 import { syncStalkerPortal } from '../services/stalkerClient';
 import { parseXmltv } from '../services/epgParser';
+import { sealBackup, openBackup } from '../services/backup';
 import { fetchWithFallback } from '../services/streamProxy';
 import type {
   AppSettings,
@@ -27,6 +28,8 @@ export type NavTab =
   | 'settings';
 
 const SETTINGS_KEY = 'basha_iptv_settings_v1';
+const LEGACY_MIGRATION_KEY = 'basha-electron-origin-migrated';
+let legacyMigration: Promise<void> | undefined;
 
 const DEFAULT_SETTINGS: AppSettings = {
   language: 'ar',
@@ -132,7 +135,7 @@ interface AppState {
 
   // Playlists
   addM3uUrlPlaylist: (name: string, url: string) => Promise<void>;
-  addM3uFilePlaylist: (name: string, content: string) => Promise<void>;
+  addM3uFilePlaylist: (name: string, content: string, sourceUrl?: string, resolvedUrl?: string) => Promise<void>;
   addXtreamPlaylist: (params: {
     name: string;
     serverUrl: string;
@@ -146,9 +149,29 @@ interface AppState {
   }) => Promise<void>;
   handleTransferredPlaylist: (payload: PlaylistTransferPayload) => Promise<void>;
   deletePlaylist: (id: string) => Promise<void>;
-  loadEpgFromUrl: (url: string) => Promise<number>;
-  exportBackupJson: () => Promise<string>;
-  importBackupJson: (json: string) => Promise<void>;
+  refreshPlaylist: (id: string) => Promise<void>;
+  loadEpgFromUrl: (url: string, playlistId: string) => Promise<number>;
+  exportBackupJson: (password: string) => Promise<string>;
+  importBackupJson: (json: string, password: string) => Promise<void>;
+}
+
+async function migrateLegacyStorage() {
+  if (location.protocol !== 'basha:' || localStorage.getItem(LEGACY_MIGRATION_KEY)) return;
+  const old = await window.bashaDesktop?.getLegacyStorage?.();
+  if (!old) return;
+  await db.transaction('rw', db.playlists, db.channels, db.favorites, db.history, db.epg, async () => {
+    if (await db.playlists.count()) return;
+    await db.playlists.bulkPut(old.playlists ?? []);
+    await db.channels.bulkPut(old.channels ?? []);
+    await db.favorites.bulkPut(old.favorites ?? []);
+    await db.history.bulkPut(old.history ?? []);
+    await db.epg.bulkPut(old.epg ?? []);
+  });
+  if (old.settings && !localStorage.getItem(SETTINGS_KEY)) localStorage.setItem(SETTINGS_KEY, old.settings);
+  if (old.activePlaylistId && !localStorage.getItem('basha-active-playlist')) {
+    localStorage.setItem('basha-active-playlist', old.activePlaylistId);
+  }
+  localStorage.setItem(LEGACY_MIGRATION_KEY, '1');
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -180,13 +203,19 @@ export const useAppStore = create<AppState>((set, get) => ({
   init: async () => {
     if (get().initialized) return;
 
+    legacyMigration ??= migrateLegacyStorage().catch(() => {
+      legacyMigration = undefined;
+      get().showToast('تعذر استيراد بيانات نسخة Windows السابقة.');
+    });
+    await legacyMigration;
+    set({ settings: loadSettings() });
     let playlists = await db.playlists.toArray();
     if (playlists.length === 0) {
       const demo = buildDemoBundle();
       await db.transaction('rw', db.playlists, db.channels, db.epg, async () => {
         await db.playlists.put(demo.playlist);
         await db.channels.bulkPut(demo.channels);
-        await db.epg.bulkPut(demo.epg);
+        await db.epg.bulkPut(demo.epg.map(program => ({ ...program, playlistId: demo.playlist.id })));
       });
       playlists = [demo.playlist];
     }
@@ -197,23 +226,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       db.epg.toArray(),
     ]);
 
-    const activePlaylistId = playlists[0]?.id ?? null;
-
-    // Pre-populate multi-view with first 2 demo live channels if empty
-    let defaultMulti: (ChannelItem | null)[] = [null, null, null, null];
-    if (activePlaylistId) {
-      const firstLives = await db.channels
-        .where('[playlistId+kind]')
-        .equals([activePlaylistId, 'live'])
-        .limit(4)
-        .toArray();
-      defaultMulti = [
-        firstLives[0] ?? null,
-        firstLives[1] ?? null,
-        firstLives[2] ?? null,
-        firstLives[3] ?? null,
-      ];
-    }
+    let remembered: string | null = null;
+    try { remembered = localStorage.getItem('basha-active-playlist'); } catch { /* Storage can be disabled. */ }
+    const activePlaylistId = playlists.find(playlist => playlist.id === remembered)?.id ?? playlists[0]?.id ?? null;
 
     set({
       initialized: true,
@@ -222,7 +237,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       favoriteIds: new Set(favs.map((f) => f.channelId)),
       history,
       epgPrograms,
-      multiViewChannels: defaultMulti,
     });
 
     // Apply document direction for Arabic/English
@@ -232,7 +246,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setActiveTab: (tab) => set({ activeTab: tab }),
-  setActivePlaylist: (id) => set({ activePlaylistId: id }),
+  setActivePlaylist: id => {
+    try { localStorage.setItem('basha-active-playlist', id); } catch { /* Use session selection. */ }
+    set({ activePlaylistId: id });
+  },
   setGlobalSearch: (q) => set({ globalSearch: q }),
   setCastModalOpen: (open) => set({ castModalOpen: open }),
   setQrModalOpen: (open) => set({ qrModalOpen: open }),
@@ -302,18 +319,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ pendingProtectedChannel: channel });
       return;
     }
-        if (openModal && window.BashaAndroid?.openNativePlayer && channel.url) {
+    const resumePosition = channel.kind === 'live' ? 0 : get().history.find((item) => item.channelId === channel.id)?.position ?? 0;
+    if (openModal && window.BashaAndroid?.openNativePlayer && channel.url) {
       set({ activeChannel: channel, playerOpen: false });
-      void get().recordWatchProgress(channel, 0, 0);
+      if (!resumePosition) void get().recordWatchProgress(channel, 0, 0);
       window.BashaAndroid.openNativePlayer(
         channel.url,
         channel.name,
-        settings.customUserAgent || 'BashaIPTV/2.0 (SmartTV; Android TV)'
+        settings.customUserAgent || 'BashaIPTV/2.0 (SmartTV; Android TV)',
+        channel.kind,
+        resumePosition,
+        channel.id
       );
       return;
     }
     set({ activeChannel: channel, playerOpen: openModal });
-    void get().recordWatchProgress(channel, 0, 0);
+    if (!resumePosition) void get().recordWatchProgress(channel, 0, 0);
   },
 
   closePlayer: () => set({ playerOpen: false }),
@@ -328,6 +349,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       group: 'Companion Cast',
       logo: payload.logo,
       url: payload.url,
+      startPosition: payload.kind !== 'live' ? payload.position : undefined,
     };
     set({ activeChannel: synthetic, playerOpen: true });
     get().showToast(`تم استقبال البث: ${synthetic.name}`);
@@ -361,15 +383,18 @@ export const useAppStore = create<AppState>((set, get) => ({
   setMultiViewActiveAudio: (index) => set({ multiViewActiveAudioIndex: index }),
 
   toggleFavorite: async (channelId) => {
-    const favs = new Set(get().favoriteIds);
-    if (favs.has(channelId)) {
-      favs.delete(channelId);
-      await db.favorites.delete(channelId);
-    } else {
-      favs.add(channelId);
-      await db.favorites.put({ channelId, addedAt: Date.now() });
-    }
-    set({ favoriteIds: favs });
+    const added = await db.transaction('rw', db.favorites, async () => {
+      const existing = await db.favorites.get(channelId);
+      if (existing) await db.favorites.delete(channelId);
+      else await db.favorites.add({ channelId, addedAt: Date.now() });
+      return !existing;
+    });
+    set(state => {
+      const favoriteIds = new Set(state.favoriteIds);
+      if (added) favoriteIds.add(channelId);
+      else favoriteIds.delete(channelId);
+      return { favoriteIds };
+    });
   },
 
   addM3uUrlPlaylist: async (name, url) => {
@@ -379,23 +404,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       const res = await fetchWithFallback(url, settings.useProxy, settings.customUserAgent);
       if (!res.ok) throw new Error(`تعذر تحميل القائمة (${res.status})`);
       const text = await res.text();
-      await get().addM3uFilePlaylist(name, text);
-      // Save source URL on newly created playlist
-      const latest = get().playlists[get().playlists.length - 1];
-      if (latest) {
-        await db.playlists.update(latest.id, { url });
-        set({ playlists: await db.playlists.toArray() });
-      }
+      await get().addM3uFilePlaylist(name, text, url, res.headers.get('x-iptv-source-url') || (res.url === url ? res.url : undefined));
     } finally {
       set({ syncStatus: null });
     }
   },
 
-  addM3uFilePlaylist: async (name, content) => {
+  addM3uFilePlaylist: async (name, content, sourceUrl, resolvedUrl) => {
     set({ syncStatus: 'جاري تحليل القنوات وحفظها...' });
     try {
-      const id = `m3u_${Date.now()}`;
-      const { items, epgUrl } = parseM3U(content, id);
+      const id = `m3u_${crypto.randomUUID()}`;
+      const { items, epgUrl } = parseM3U(content, id, resolvedUrl ?? sourceUrl);
       if (items.length === 0) {
         throw new Error('لم يتم العثور على أي قنوات صالحة داخل الملف');
       }
@@ -404,6 +423,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         id,
         name: name.trim() || 'M3U Playlist',
         type: 'm3u',
+        url: sourceUrl,
         epgUrl,
         addedAt: Date.now(),
         lastSyncedAt: Date.now(),
@@ -431,7 +451,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   addXtreamPlaylist: async ({ name, serverUrl, username, password }) => {
     const { settings } = get();
-    const id = `xtream_${Date.now()}`;
+    const id = `xtream_${crypto.randomUUID()}`;
     set({ syncStatus: 'جاري الاتصال بسيرفر Xtream Codes...' });
     try {
       const { items, epgUrl, accountInfo } = await syncXtreamPlaylist(
@@ -480,7 +500,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   addStalkerPlaylist: async ({ name, portalUrl, macAddress }) => {
     const { settings } = get();
-    const id = `stalker_${Date.now()}`;
+    const id = `stalker_${crypto.randomUUID()}`;
     set({ syncStatus: 'جاري الاتصال ببورتال Stalker...' });
     try {
       const { items } = await syncStalkerPortal(
@@ -541,9 +561,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
       } else if (payload.url) {
         await get().addM3uUrlPlaylist(payload.name || 'M3U من الموبايل', payload.url);
+      } else {
+        throw new Error('بيانات القائمة غير مكتملة');
       }
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : 'فشل تفعيل القائمة المستقبلة');
+      throw err;
     }
   },
 
@@ -552,33 +575,106 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().showToast('لا يمكن حذف القائمة التجريبية الوحيدة');
       return;
     }
-    await db.transaction('rw', db.playlists, db.channels, async () => {
+    await db.transaction('rw', db.playlists, db.channels, db.favorites, db.history, db.epg, async () => {
+      const channelIds = await db.channels.where('playlistId').equals(id).primaryKeys();
+      const watchedIds = await db.history.where('playlistId').equals(id).primaryKeys();
+      await db.favorites.bulkDelete([...channelIds, ...watchedIds]);
+      await db.history.bulkDelete(watchedIds);
+      await db.epg.where('playlistId').equals(id).delete();
       await db.playlists.delete(id);
       await db.channels.where('playlistId').equals(id).delete();
     });
     const playlists = await db.playlists.toArray();
     const nextActive =
       get().activePlaylistId === id ? playlists[0]?.id ?? null : get().activePlaylistId;
-    set({ playlists, activePlaylistId: nextActive });
+    const current = get();
+    set({
+      playlists, activePlaylistId: nextActive,
+      favoriteIds: new Set(await db.favorites.toCollection().primaryKeys()),
+      history: current.history.filter(item => item.playlistId !== id),
+      epgPrograms: current.epgPrograms.filter(program => program.playlistId !== id),
+      multiViewChannels: current.multiViewChannels.map(item => item?.playlistId === id ? null : item),
+      ...(current.activeChannel?.playlistId === id && { activeChannel: null, playerOpen: false }),
+    });
     get().showToast('تم حذف القائمة بنجاح');
   },
 
-  loadEpgFromUrl: async (url) => {
+  refreshPlaylist: async (id) => {
+    const { settings } = get();
+    const playlist = await db.playlists.get(id);
+    if (!playlist?.url) throw new Error('القائمة لا تخص رابطًا يمكن تحديثه.');
+    set({ syncStatus: 'جاري تحديث القائمة...' });
+    try {
+      const params = { playlistId: id, useProxy: settings.useProxy, userAgent: settings.customUserAgent };
+      let items: ChannelItem[];
+      let epgUrl = playlist.epgUrl;
+      let accountInfo = playlist.accountInfo;
+      if (playlist.type === 'xtream' && playlist.username && playlist.password) {
+        ({ items, epgUrl, accountInfo } = await syncXtreamPlaylist({
+          ...params, serverUrl: playlist.url, username: playlist.username, password: playlist.password,
+        }));
+      } else if (playlist.type === 'stalker' && playlist.macAddress) {
+        ({ items } = await syncStalkerPortal({ ...params, portalUrl: playlist.url, macAddress: playlist.macAddress }));
+      } else if (playlist.type === 'm3u') {
+        const res = await fetchWithFallback(playlist.url, settings.useProxy, settings.customUserAgent);
+        if (!res.ok) throw new Error(`تعذر تحديث القائمة (${res.status})`);
+        const fresh = parseM3U(await res.text(), id, res.headers.get('x-iptv-source-url') || playlist.url);
+        ({ items } = fresh);
+        epgUrl = fresh.epgUrl ?? epgUrl;
+      } else {
+        throw new Error('بيانات الاشتراك غير مكتملة.');
+      }
+      if (!items.length) throw new Error('القائمة الجديدة فارغة.');
+      const counts = { live: 0, movie: 0, series: 0 };
+      for (const item of items) counts[item.kind]++;
+      await db.transaction('rw', db.playlists, db.channels, async () => {
+        if (!await db.playlists.get(id)) throw new Error('القائمة اتحذفت أثناء التحديث.');
+        const existing = await db.channels.where('playlistId').equals(id).toArray();
+        if (playlist.type === 'm3u') {
+          const key = (item: ChannelItem) => JSON.stringify([item.kind, item.tvgId || item.url, item.name]);
+          const byKey = new Map<string, string[]>();
+          for (const item of existing) {
+            const itemKey = key(item);
+            const list = byKey.get(itemKey) ?? [];
+            list.push(item.id);
+            byKey.set(itemKey, list);
+          }
+          for (const item of items) item.id = byKey.get(key(item))?.shift() ?? `${id}_${crypto.randomUUID()}`;
+        }
+        const incomingIds = new Set(items.map(item => item.id));
+        await db.channels.bulkDelete(existing.filter(item => !incomingIds.has(item.id)).map(item => item.id));
+        await db.channels.bulkPut(items);
+        await db.playlists.update(id, {
+          epgUrl, accountInfo, lastSyncedAt: Date.now(), channelCount: counts.live,
+          movieCount: counts.movie, seriesCount: counts.series,
+        });
+      });
+      set({ playlists: await db.playlists.toArray() });
+      get().showToast('تم تحديث القائمة');
+    } finally {
+      set({ syncStatus: null });
+    }
+  },
+
+  loadEpgFromUrl: async (url, playlistId) => {
     const { settings } = get();
     set({ syncStatus: 'جاري تحميل دليل البرامج (EPG)...' });
     try {
       const res = await fetchWithFallback(url, settings.useProxy, settings.customUserAgent);
       if (!res.ok) throw new Error(`تعذر تحميل ملف EPG (${res.status})`);
       const xml = await res.text();
-      const programs = parseXmltv(xml);
-      await db.transaction('rw', db.epg, async () => {
-        await db.epg.clear();
+      const programs = parseXmltv(xml).map(program => ({ ...program, playlistId, id: `${playlistId}:${program.id}` }));
+      if (!programs.length) throw new Error('الدليل لا يحتوي على برامج حديثة صالحة.');
+      await db.transaction('rw', db.epg, db.playlists, async () => {
+        if (!await db.playlists.get(playlistId)) throw new Error('القائمة غير متاحة.');
+        await db.epg.where('playlistId').equals(playlistId).delete();
+        await db.playlists.update(playlistId, { epgUrl: url });
         const CHUNK = 5000;
         for (let i = 0; i < programs.length; i += CHUNK) {
           await db.epg.bulkPut(programs.slice(i, i + CHUNK));
         }
       });
-      set({ epgPrograms: programs });
+      set({ epgPrograms: await db.epg.toArray(), playlists: await db.playlists.toArray() });
       get().showToast(`تم تحديث ${programs.length.toLocaleString()} برنامج في دليل القنوات`);
       return programs.length;
     } finally {
@@ -586,32 +682,42 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  exportBackupJson: async () => {
-    const playlists = await db.playlists.toArray();
-    const favorites = await db.favorites.toArray();
-    return JSON.stringify(
-      {
-        version: 1,
-        exportedAt: new Date().toISOString(),
-        settings: get().settings,
-        playlists: playlists.filter((p) => p.type !== 'demo'),
-        favorites,
-      },
-      null,
-      2
-    );
+  exportBackupJson: async (password) => {
+    const data = await db.transaction('r', db.playlists, db.channels, db.favorites, db.history, async () => ({
+      version: 2 as const,
+      settings: get().settings,
+      playlists: await db.playlists.toArray(),
+      channels: await db.channels.toArray(),
+      favorites: await db.favorites.toArray(),
+      history: await db.history.toArray(),
+    }));
+    return sealBackup(data, password);
   },
 
-  importBackupJson: async (json) => {
-    const data = JSON.parse(json);
-    if (data.settings) {
-      get().updateSettings(data.settings);
-    }
-    if (Array.isArray(data.favorites)) {
-      await db.favorites.bulkPut(data.favorites);
-      const favs = await db.favorites.toArray();
-      set({ favoriteIds: new Set(favs.map((f) => f.channelId)) });
-    }
-    get().showToast('تم استعادة الإعدادات والمفضلة بنجاح');
+  importBackupJson: async (json, password) => {
+    const data = await openBackup(json, password);
+    const playlists = data.playlists;
+    const channels = data.channels;
+    const favorites = data.favorites;
+    const history = data.history;
+    await db.transaction('rw', db.playlists, db.channels, db.favorites, db.history, async () => {
+      if (data.version === 2) {
+        await db.playlists.bulkPut(playlists);
+        await db.channels.bulkPut(channels);
+        await db.history.bulkPut(history);
+      }
+      const channelIds = new Set(await db.channels.toCollection().primaryKeys());
+      const historyIds = new Set(await db.history.toCollection().primaryKeys());
+      await db.favorites.bulkPut(favorites.filter(item => channelIds.has(item.channelId) || historyIds.has(item.channelId)));
+    });
+    if (data.settings) get().updateSettings(data.settings);
+    const restoredPlaylists = await db.playlists.toArray();
+    set({
+      playlists: restoredPlaylists,
+      activePlaylistId: get().activePlaylistId ?? restoredPlaylists[0]?.id ?? null,
+      favoriteIds: new Set(await db.favorites.toCollection().primaryKeys()),
+      history: await db.history.orderBy('updatedAt').reverse().limit(30).toArray(),
+    });
+    get().showToast(data.version === 2 ? 'تمت استعادة النسخة الاحتياطية' : 'تم استيراد الإعدادات والمفضلة المرتبطة بالقوائم الموجودة');
   },
 }));

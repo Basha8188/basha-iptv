@@ -32,6 +32,12 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({ favoritesOnly = false })
   const [channels, setChannels] = useState<ChannelItem[]>([]);
   const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
   const [previewChannel, setPreviewChannel] = useState<ChannelItem | null>(null);
+  const playlists = useAppStore((s) => s.playlists);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
   const [displayLimit, setDisplayLimit] = useState(120);
 
   useEffect(() => {
@@ -43,12 +49,12 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({ favoritesOnly = false })
         if (!cancelled) {
           const valid = items as ChannelItem[];
           setChannels(valid);
-          if (!previewChannel && valid[0]) setPreviewChannel(valid[0]);
+          setPreviewChannel(current => valid.find(channel => channel.id === current?.id) ?? null);
         }
         return;
       }
 
-      if (!activePlaylistId) return;
+      if (!activePlaylistId) { setChannels([]); setPreviewChannel(null); return; }
       const items = await db.channels
         .where('[playlistId+kind]')
         .equals([activePlaylistId, 'live'])
@@ -57,14 +63,14 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({ favoritesOnly = false })
         setChannels(items);
         setSelectedGroup('ALL');
         setDisplayLimit(120);
-        if (items[0]) setPreviewChannel(items[0]);
+        setPreviewChannel(current => items.find(channel => channel.id === current?.id) ?? null);
       }
     };
     void load();
     return () => {
       cancelled = true;
     };
-  }, [activePlaylistId, favoritesOnly, favoriteIds]);
+  }, [activePlaylistId, favoritesOnly, favoriteIds, playlists]);
 
   const groups = useMemo(() => {
     const counts = new Map<string, number>();
@@ -86,18 +92,17 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({ favoritesOnly = false })
 
   // Quick lookup for currently airing EPG program
   const nowEpgMap = useMemo(() => {
-    const now = Date.now();
     const map = new Map<string, EpgProgram>();
     for (const p of epgPrograms) {
       if (p.start <= now && p.end >= now) {
-        map.set(p.channelId, p);
+        map.set(`${p.playlistId ?? ''}:${p.channelId}`, p);
       }
     }
     return map;
-  }, [epgPrograms]);
+  }, [epgPrograms, now]);
 
   const previewProgram = previewChannel?.tvgId
-    ? nowEpgMap.get(previewChannel.tvgId)
+    ? (nowEpgMap.get(`${previewChannel.playlistId}:${previewChannel.tvgId}`) ?? nowEpgMap.get(`:${previewChannel.tvgId}`))
     : undefined;
 
   return (
@@ -160,7 +165,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({ favoritesOnly = false })
               {filtered.slice(0, displayLimit).map((ch) => {
                 const isSelected = previewChannel?.id === ch.id;
                 const isFav = favoriteIds.has(ch.id);
-                const prog = ch.tvgId ? nowEpgMap.get(ch.tvgId) : undefined;
+                const prog = ch.tvgId ? (nowEpgMap.get(`${ch.playlistId}:${ch.tvgId}`) ?? nowEpgMap.get(`:${ch.tvgId}`)) : undefined;
                 const progressPct = prog
                   ? Math.min(
                       100,

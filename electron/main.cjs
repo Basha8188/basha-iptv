@@ -1,16 +1,35 @@
-const { app, BrowserWindow, ipcMain, session, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, session, shell, protocol, net } = require('electron');
 const path = require('node:path');
 const http = require('node:http');
 const os = require('node:os');
-const { discoverDlnaDevices, castUrlToDlna } = require('./dlna.cjs');
+const fs = require('node:fs');
+const { pathToFileURL } = require('node:url');
+const { discoverDlnaDevices, castUrlToDlna, controlDlna, supportsDlnaSeek } = require('./dlna.cjs');
+const { createCastRelay } = require('./castRelay.cjs');
+const { discoverGoogleCastDevices } = require('./googleCastDiscovery.cjs');
+const { createGoogleCastSender } = require('./googleCastSender.cjs');
+const crypto = require('node:crypto');
 
 let mainWindow = null;
 let castServer = null;
 const CAST_PORT = 45890;
+const relay = createCastRelay();
+const googleCastSender = createGoogleCastSender(status => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('basha:google-cast-status', status);
+});
+let discoveredTvs = new Map();
+let pairing = null;
+const transfers = new Map();
+const appDirectory = path.join(__dirname, '../dist');
+let legacySnapshot;
+protocol.registerSchemesAsPrivileged([{ scheme: 'basha', privileges: {
+  standard: true, secure: true, supportFetchAPI: true, corsEnabled: true,
+} }]);
 
 function getLocalIp() {
   const interfaces = os.networkInterfaces();
-  for (const name of Object.keys(interfaces)) {
+  const names = Object.keys(interfaces).sort((a, b) => Number(/virtual|vpn|hyper-v|vmware|wsl|tun|tap/i.test(a)) - Number(/virtual|vpn|hyper-v|vmware|wsl|tun|tap/i.test(b)));
+  for (const name of names) {
     for (const iface of interfaces[name] || []) {
       if (iface.family === 'IPv4' && !iface.internal) {
         return iface.address;
@@ -20,12 +39,86 @@ function getLocalIp() {
   return '127.0.0.1';
 }
 
+async function readPayload(req) {
+  const buffers = [];
+  let length = 0;
+  for await (const chunk of req) {
+    length += chunk.length;
+    if (length > 16384) throw new Error('Request body too large');
+    buffers.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(buffers).toString('utf8'));
+}
+
+function verifyPairing(req) {
+  if (!pairing || Date.now() > pairing.expires || pairing.failures >= 12) return false;
+  const supplied = Buffer.from(String(req.headers['x-basha-code'] ?? ''));
+  const expected = Buffer.from(pairing.code);
+  const valid = supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+  if (!valid) pairing.failures++;
+  return valid;
+}
+
+function validatePayload(value, cast) {
+  if (!value || typeof value !== 'object' || typeof value.url !== 'string') throw new Error('Missing URL');
+  const url = new URL(value.url);
+  if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Unsupported URL');
+  if (cast) {
+    if (!['live', 'movie', 'series'].includes(value.kind) || typeof value.title !== 'string') throw new Error('Invalid cast');
+    return {
+      url: url.href, title: value.title.slice(0, 300), kind: value.kind,
+      position: Number.isFinite(value.position) && value.position >= 0 ? value.position : 0,
+    };
+  }
+  const { type, username, password, macAddress } = value;
+  if (!['m3u', 'xtream', 'stalker'].includes(type)
+      || (type === 'xtream' && (typeof username !== 'string' || !username || typeof password !== 'string' || !password))
+      || (type === 'stalker' && (typeof macAddress !== 'string' || !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(macAddress)))) {
+    throw new Error('Invalid playlist');
+  }
+  return { url: url.href, type, username, password, macAddress, name: String(value.name ?? '').slice(0, 300) };
+}
+
+async function receiveCompanion(req, res, cast) {
+  if (!verifyPairing(req)) { res.writeHead(403).end(); return; }
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) {
+    res.writeHead(503).end();
+    return;
+  }
+  let payload;
+  try {
+    payload = validatePayload(await readPayload(req), cast);
+  } catch {
+    if (!res.destroyed) res.writeHead(400).end();
+    return;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) { res.writeHead(503).end(); return; }
+  if (cast) {
+    mainWindow.webContents.send('basha:cast-received', payload);
+    res.writeHead(202).end();
+  } else {
+    if (transfers.size >= 2) { res.writeHead(429).end(); return; }
+    const id = crypto.randomUUID();
+    const confirmed = new Promise(resolve => {
+      const timer = setTimeout(() => { transfers.delete(id); resolve(504); }, 70000);
+      transfers.set(id, ok => {
+        clearTimeout(timer);
+        transfers.delete(id);
+        resolve(ok ? 200 : 422);
+      });
+    });
+    mainWindow.webContents.send('basha:playlist-received', payload, id);
+    res.writeHead(await confirmed).end();
+  }
+}
+
 function startCompanionCastServer() {
   if (castServer) return;
   castServer = http.createServer((req, res) => {
+    if (relay.handle(req, res)) return;
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Basha-Code');
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -46,58 +139,8 @@ function startCompanionCastServer() {
       return;
     }
 
-    if (req.url && req.url.startsWith('/chromecast')) {
-      const u = new URL(req.url, 'http://localhost');
-      const streamUrl = u.searchParams.get('url') || '';
-      const title = u.searchParams.get('title') || 'Basha IPTV';
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(`<!doctype html>
-<html lang="ar" dir="rtl"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Basha IPTV — Chromecast</title>
-<script src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
-<style>body{margin:0;background:#07080d;color:#fff;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}
-.box{max-width:460px;width:100%;background:#111422;border:1px solid rgba(255,255,255,.12);border-radius:24px;padding:24px;text-align:center}
-h2{margin:0 0 8px;color:#c4b5fd}p{font-size:13px;color:#94a3b8}
-button{margin-top:16px;padding:13px 24px;border:0;border-radius:14px;background:linear-gradient(90deg,#7c3aed,#c026d3);color:#fff;font-weight:700;font-size:15px;cursor:pointer;width:100%}
-#st{margin-top:12px;font-size:13px;color:#6ee7b7}</style></head><body><div class="box">
-<h2>Basha IPTV — إرسال عبر Chromecast</h2>
-<p>${title.replace(/</g, '&lt;')}</p>
-<button onclick="startCast()">اختر جهاز Chromecast / Android TV</button>
-<div id="st">افتح هذه الصفحة في متصفح Google Chrome ثم اضغط الزر أعلاه.</div>
-</div><script>
-const STREAM_URL = ${JSON.stringify(streamUrl)};
-const TITLE = ${JSON.stringify(title)};
-window['__onGCastApiAvailable'] = function(isAvailable) {
-  if (isAvailable) {
-    cast.framework.CastContext.getInstance().setOptions({
-      receiverApplicationId: chrome.cast.media.DEFAULT_MEDIA_RECEIVER_APP_ID,
-      autoJoinPolicy: chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED
-    });
-    document.getElementById('st').textContent = 'Chromecast جاهز! اضغط الزر لاختيار الشاشة.';
-  }
-};
-async function startCast() {
-  try {
-    const ctx = cast.framework.CastContext.getInstance();
-    await ctx.requestSession();
-    const session = ctx.getCurrentSession();
-    const ct = STREAM_URL.includes('.m3u8') ? 'application/x-mpegurl' : 'video/mp4';
-    const mediaInfo = new chrome.cast.media.MediaInfo(STREAM_URL, ct);
-    const meta = new chrome.cast.media.GenericMediaMetadata();
-    meta.title = TITLE;
-    mediaInfo.metadata = meta;
-    await session.loadMedia(new chrome.cast.media.LoadRequest(mediaInfo));
-    document.getElementById('st').textContent = 'تم الإرسال للشاشة بنجاح!';
-  } catch (e) {
-    document.getElementById('st').textContent = 'تأكد أنك فاتح في Chrome وأن الشاشة على نفس الواي فاي: ' + (e.message || e);
-  }
-}
-</script></body></html>`);
-      return;
-    }
-
     if (req.url === '/pair' && req.method === 'GET') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(`<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>Basha IPTV — إرسال اشتراك للتليفزيون</title>
@@ -122,51 +165,25 @@ button{width:100%;margin-top:16px;padding:13px;border:0;border-radius:14px;backg
 <div class="msg" id="msg"></div>
 </div><script>
 function toggle(){var t=document.getElementById('type').value;document.getElementById('xt').style.display=t==='xtream'?'block':'none';document.getElementById('st').style.display=t==='stalker'?'block':'none';}
-async function send(){var b={type:type.value,name:name.value,url:url.value,username:u.value,password:p.value,macAddress:mac.value};
-var r=await fetch('/transfer-playlist',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
-msg.textContent=r.ok?'تم الإرسال بنجاح! جاري التفعيل على الشاشة...':'حدث خطأ أثناء الإرسال';}
+async function send(){
+  const field = (id) => document.getElementById(id);
+  const b = {type:field('type').value,name:field('name').value,url:field('url').value,
+    username:field('u').value,password:field('p').value,macAddress:field('mac').value};
+  field('msg').textContent = 'جاري تفعيل القائمة…';
+  try {
+    const code = new URLSearchParams(location.hash.slice(1)).get('code') || '';
+    const r = await fetch('/transfer-playlist',{method:'POST',headers:{'Content-Type':'application/json','X-Basha-Code':code},body:JSON.stringify(b)});
+    field('msg').textContent = r.ok ? 'تمت إضافة القائمة' : r.status === 403
+      ? 'رمز الاقتران منتهي أو غير صحيح. افتح QR جديد.' : 'تعذر إضافة القائمة. راجع البيانات وحالة السيرفر.';
+  } catch { field('msg').textContent = 'تعذر الاتصال بالتطبيق المستقبل.'; }
+}
 </script></body></html>`);
       return;
     }
 
-    if (req.url === '/transfer-playlist' && req.method === 'POST') {
-      let body = '';
-      req.on('data', (chunk) => { body += chunk; });
-      req.on('end', () => {
-        try {
-          const payload = JSON.parse(body);
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('basha:playlist-received', payload);
-            if (mainWindow.isMinimized()) mainWindow.restore();
-            mainWindow.focus();
-          }
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true }));
-        } catch {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Invalid playlist payload' }));
-        }
-      });
-      return;
-    }
-
-    if (req.url === '/cast' && req.method === 'POST') {
-      let body = '';
-      req.on('data', (chunk) => { body += chunk; });
-      req.on('end', () => {
-        try {
-          const payload = JSON.parse(body);
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('basha:cast-received', payload);
-            if (mainWindow.isMinimized()) mainWindow.restore();
-            mainWindow.focus();
-          }
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true }));
-        } catch {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Invalid cast payload' }));
-        }
+    if (req.method === 'POST' && ['/transfer-playlist', '/cast'].includes(req.url)) {
+      void receiveCompanion(req, res, req.url === '/cast').catch(() => {
+        if (!res.headersSent && !res.destroyed) res.writeHead(500).end();
       });
       return;
     }
@@ -177,6 +194,65 @@ msg.textContent=r.ok?'تم الإرسال بنجاح! جاري التفعيل ع
 
   castServer.listen(CAST_PORT, '0.0.0.0');
   castServer.on('error', () => {});
+}
+
+function registerAppProtocol() {
+  protocol.handle('basha', async request => {
+    const url = new URL(request.url);
+    if (url.hostname !== 'app' || request.method !== 'GET') return new Response(null, { status: 404 });
+    try {
+      const requested = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname);
+      const file = path.resolve(appDirectory, '.' + requested);
+      const relative = path.relative(appDirectory, file);
+      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return new Response(null, { status: 404 });
+      const response = await net.fetch(pathToFileURL(file).href);
+      const headers = new Headers(response.headers);
+      headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src * data: blob:; media-src * blob: data:; connect-src *; worker-src 'self' blob:; object-src 'none'; frame-src 'none'");
+      return new Response(response.body, { status: response.status, headers });
+    } catch {
+      return new Response(null, { status: 404 });
+    }
+  });
+}
+
+async function readLegacyStorage() {
+  const legacy = new BrowserWindow({
+    show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  try {
+    await legacy.loadFile(path.join(appDirectory, 'legacy-storage.html'));
+    return await legacy.webContents.executeJavaScript(`
+      (async () => {
+        const name = 'BashaIPTV_DB_v1';
+        const settings = localStorage.getItem('basha_iptv_settings_v1');
+        const activePlaylistId = localStorage.getItem('basha-active-playlist');
+        const snapshot = { settings, activePlaylistId };
+        if (!(await indexedDB.databases()).some(db => db.name === name)) return snapshot;
+        const db = await new Promise((resolve, reject) => {
+          const request = indexedDB.open(name);
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        try {
+          const stores = Array.from(db.objectStoreNames).filter(store =>
+            ['playlists', 'channels', 'favorites', 'history', 'epg'].includes(store)
+          );
+          if (!stores.length) return snapshot;
+          const transaction = db.transaction(stores, 'readonly');
+          await Promise.all(stores.map(store => new Promise((resolve, reject) => {
+            const request = transaction.objectStore(store).getAll();
+            request.onsuccess = () => { snapshot[store] = request.result; resolve(); };
+            request.onerror = () => reject(request.error);
+          })));
+          return snapshot;
+        } finally {
+          db.close();
+        }
+      })()
+    `);
+  } finally {
+    legacy.destroy();
+  }
 }
 
 function createWindow() {
@@ -193,11 +269,22 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      webSecurity: false,
+      webSecurity: true,
+      allowRunningInsecureContent: true,
+      sandbox: true,
     },
   });
 
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+  mainWindow.webContents.on('will-navigate', event => event.preventDefault());
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  session.defaultSession.webRequest.onHeadersReceived({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
+    if (details.webContentsId !== mainWindow?.webContents.id || !['xhr', 'media', 'image'].includes(details.resourceType)) {
+      callback({});
+      return;
+    }
     const headers = { ...details.responseHeaders };
     delete headers['access-control-allow-origin'];
     delete headers['Access-Control-Allow-Origin'];
@@ -208,15 +295,16 @@ function createWindow() {
 
   const isDev = !app.isPackaged;
   if (isDev) {
-    mainWindow.loadURL('http://localhost:5173');
+    mainWindow.loadURL('http://127.0.0.1:5173');
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    mainWindow.loadURL('basha://app/index.html');
   }
 
   mainWindow.on('closed', () => { mainWindow = null; });
 }
 
 app.whenReady().then(() => {
+  registerAppProtocol();
   startCompanionCastServer();
   createWindow();
   app.on('activate', () => {
@@ -225,8 +313,23 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
-  if (castServer) castServer.close();
-  if (process.platform !== 'darwin') app.quit();
+  if (process.platform !== 'darwin') {
+    castServer?.close();
+    app.quit();
+  }
+});
+
+ipcMain.handle('basha:arm-receiver', (event) => {
+  trustCastCaller(event);
+  if (!pairing || Date.now() >= pairing.expires || pairing.failures >= 12) {
+    pairing = { code: String(crypto.randomInt(10000000, 100000000)), expires: Date.now() + 10 * 60 * 1000, failures: 0 };
+  }
+  return { code: pairing.code, ip: getLocalIp(), castPort: CAST_PORT };
+});
+
+ipcMain.handle('basha:playlist-result', (event, { id, ok }) => {
+  trustCastCaller(event);
+  transfers.get(id)?.(Boolean(ok));
 });
 
 ipcMain.handle('basha:get-device-info', () => ({
@@ -263,16 +366,81 @@ ipcMain.handle('basha:minimize-window', () => {
 ipcMain.handle('basha:close-window', () => {
   if (mainWindow) mainWindow.close();
 });
-ipcMain.handle('basha:discover-tvs', async () => {
-  return await discoverDlnaDevices(2600);
+function trustCastCaller(event) {
+  if (event.sender !== mainWindow?.webContents || event.senderFrame !== mainWindow.webContents.mainFrame
+      || event.senderFrame.url !== mainWindow.webContents.getURL()) throw new Error('Invalid cast caller');
+}
+
+function receiverMedia(payload, device) {
+  const mime = relay.mimeType(payload.url, payload.kind);
+  const address = device?.localAddress && device.localAddress !== '0.0.0.0'
+    ? device.localAddress : getLocalIp();
+  const url = mime === 'application/dash+xml' ? payload.url
+    : relay.createUrl(`http://${address}:${CAST_PORT}`, payload.url, payload.userAgent);
+  return { url, mime };
+}
+
+ipcMain.handle('basha:legacy-storage', (event) => {
+  trustCastCaller(event);
+  if (!app.isPackaged) return null;
+  legacySnapshot ??= readLegacyStorage().catch(error => { legacySnapshot = undefined; throw error; });
+  return legacySnapshot;
 });
 
-ipcMain.handle('basha:cast-dlna', async (_e, { controlUrl, url, title }) => {
-  return await castUrlToDlna(controlUrl, url, title);
+ipcMain.handle('basha:stalker-json', async (event, { url, mac, token, userAgent }) => {
+  trustCastCaller(event);
+  const target = new URL(url);
+  if (!['http:', 'https:'].includes(target.protocol) || !/\.php$/i.test(target.pathname)
+      || !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(mac)) throw new Error('Invalid Stalker portal');
+  const headers = { 'User-Agent': userAgent || 'BashaIPTV/2.0', Cookie: `mac=${encodeURIComponent(mac)}; stb_lang=en; timezone=UTC` };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(target, { headers, redirect: 'manual', signal: AbortSignal.timeout(25000) });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`Stalker returned HTTP ${response.status}`);
+  }
+  return response.json();
 });
 
-ipcMain.handle('basha:open-chrome-cast', async (_e, { url, title }) => {
-  const castPage = `http://127.0.0.1:${CAST_PORT}/chromecast?url=${encodeURIComponent(url)}&title=${encodeURIComponent(title || 'Basha IPTV')}`;
-  await shell.openExternal(castPage);
-  return { ok: true, url: castPage };
+ipcMain.handle('basha:discover-tvs', async (event) => {
+  trustCastCaller(event);
+  const [dlna, googleCast] = await Promise.all([discoverDlnaDevices(), discoverGoogleCastDevices()]);
+  const devices = [...googleCast, ...dlna];
+  for (const device of devices) discoveredTvs.set(device.controlUrl || device.id, device);
+  return devices;
+});
+
+ipcMain.handle('basha:cast-dlna', async (event, payload) => {
+  trustCastCaller(event);
+  if (!discoveredTvs.has(payload.controlUrl)) throw new Error('أعد البحث عن الشاشة أولاً');
+  const media = receiverMedia(payload, discoveredTvs.get(payload.controlUrl));
+  await castUrlToDlna(payload.controlUrl, media.url, payload.title, media.mime);
+  return { ok: true, canSeek: payload.kind !== 'live' && await supportsDlnaSeek(payload.controlUrl) };
+});
+
+ipcMain.handle('basha:control-dlna', async (event, { controlUrl, command }) => {
+  trustCastCaller(event);
+  if (!discoveredTvs.has(controlUrl)) throw new Error('أعد البحث عن الشاشة أولاً');
+  return controlDlna(controlUrl, command);
+});
+
+ipcMain.handle('basha:cast-google', async (event, payload) => {
+  trustCastCaller(event);
+  const device = discoveredTvs.get(payload.deviceId);
+  if (device?.type !== 'cast') throw new Error('أعد البحث عن جهاز Google Cast.');
+  const media = receiverMedia(payload, device);
+  if (['video/mp2t', 'video/x-matroska'].includes(media.mime)) {
+    throw new Error('الصيغة دي تحتاج رابط HLS أو MP4 على Google Cast.');
+  }
+  return googleCastSender.playOn(device, media, payload);
+});
+
+ipcMain.handle('basha:google-cast-control', (event, command) => {
+  trustCastCaller(event);
+  return googleCastSender.control(command);
+});
+
+ipcMain.handle('basha:google-cast-get-status', event => {
+  trustCastCaller(event);
+  return googleCastSender.getStatus();
 });

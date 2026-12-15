@@ -75,7 +75,7 @@ export async function syncXtreamPlaylist(
     throw new Error(`فشل الاتصال بالسيرفر (${authRes.status})`);
   }
   const authJson = await authRes.json();
-  if (!authJson?.user_info || authJson.user_info.auth === 0) {
+  if (!authJson?.user_info || String(authJson.user_info.auth) === '0') {
     throw new Error('بيانات الدخول غير صحيحة أو الاشتراك منتهي');
   }
 
@@ -111,6 +111,10 @@ export async function syncXtreamPlaylist(
         .then((r) => (r.ok ? r.json() : []))
         .catch(() => []),
     ]);
+
+  if (![liveStreams, vodStreams, seriesStreams].some((value) => Array.isArray(value) && value.length > 0)) {
+    throw new Error('الاشتراك اتصل بالسيرفر لكن لم يتم تحميل أي قنوات أو أفلام أو مسلسلات.');
+  }
 
   const toMap = (arr: XtreamCategory[]) => {
     const m = new Map<string, string>();

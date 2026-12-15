@@ -27,7 +27,7 @@ function detectKind(url: string, group: string): MediaKind {
   return 'live';
 }
 
-export function parseM3U(content: string, playlistId: string): {
+export function parseM3U(content: string, playlistId: string, sourceUrl?: string): {
   items: ChannelItem[];
   epgUrl?: string;
 } {
@@ -59,8 +59,8 @@ export function parseM3U(content: string, playlistId: string): {
     }
 
     if (line.startsWith('#EXTINF:')) {
-      const commaIdx = line.lastIndexOf(',');
-      const rawName = commaIdx >= 0 ? line.slice(commaIdx + 1).trim() : 'Unnamed Channel';
+      const commaIdx = line.match(/^((?:"[^"]*"|[^",])*),/)?.[1].length ?? -1;
+      const rawName = commaIdx >= 0 ? line.slice(commaIdx + 1).trim() : '';
       const tvgName = extractAttr(line, 'tvg-name');
       const tvgId = extractAttr(line, 'tvg-id');
       const logo = extractAttr(line, 'tvg-logo');
@@ -80,8 +80,13 @@ export function parseM3U(content: string, playlistId: string): {
 
     if (line.startsWith('#')) continue;
 
-    if (currentMeta && /^https?:\/\//i.test(line)) {
-      const kind = detectKind(line, currentMeta.group);
+    if (currentMeta) {
+      const url = resolveHttpUrl(line, sourceUrl);
+      if (!url) {
+        currentMeta = null;
+        continue;
+      }
+      const kind = detectKind(url, currentMeta.group);
       const isAdult = /\b(adult|xxx|18\+|porn)\b/i.test(
         `${currentMeta.group} ${currentMeta.name}`
       );
@@ -94,7 +99,7 @@ export function parseM3U(content: string, playlistId: string): {
         normalizedName: normalizeSearchText(currentMeta.name),
         group: currentMeta.group,
         logo: currentMeta.logo,
-        url: line,
+        url,
         tvgId: currentMeta.tvgId,
         tvgName: currentMeta.tvgName,
         catchupDays: currentMeta.catchupDays,
@@ -105,5 +110,14 @@ export function parseM3U(content: string, playlistId: string): {
     }
   }
 
-  return { items, epgUrl };
+  return { items, epgUrl: epgUrl ? resolveHttpUrl(epgUrl, sourceUrl) : undefined };
+}
+
+function resolveHttpUrl(value: string, base?: string): string | undefined {
+  try {
+    const url = new URL(value, base);
+    return /^https?:$/.test(url.protocol) ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
 }

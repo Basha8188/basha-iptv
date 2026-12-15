@@ -24,6 +24,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class MainActivity extends BridgeActivity {
+    private static final int PLAYBACK_REQUEST = 5109;
     private boolean bridgeAttached = false;
     private final ExecutorService castExecutor = Executors.newCachedThreadPool();
 
@@ -68,8 +69,8 @@ public class MainActivity extends BridgeActivity {
             WebSettings settings = webView.getSettings();
             settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
             settings.setMediaPlaybackRequiresUserGesture(false);
-            settings.setAllowUniversalAccessFromFileURLs(true);
-            settings.setAllowFileAccessFromFileURLs(true);
+            settings.setAllowUniversalAccessFromFileURLs(false);
+            settings.setAllowFileAccessFromFileURLs(false);
             settings.setJavaScriptEnabled(true);
             settings.setDomStorageEnabled(true);
 
@@ -99,15 +100,32 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != PLAYBACK_REQUEST || resultCode != RESULT_OK || data == null || bridge == null) return;
+        JSONObject progress = new JSONObject();
+        try {
+            progress.put("channelId", data.getStringExtra(NativePlayerActivity.EXTRA_CHANNEL_ID));
+            progress.put("position", data.getLongExtra(NativePlayerActivity.EXTRA_POSITION, 0) / 1000.0);
+            progress.put("duration", data.getLongExtra(NativePlayerActivity.EXTRA_DURATION, 0) / 1000.0);
+            bridge.getWebView().evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('basha:native-progress',{detail:" + progress + "}))", null);
+        } catch (Exception ignored) {}
+    }
+
     public class BashaAndroidBridge {
         @JavascriptInterface
-        public void openNativePlayer(String url, String title, String userAgent) {
+        public void openNativePlayer(String url, String title, String userAgent, String kind, double positionSeconds, String channelId) {
             runOnUiThread(() -> {
                 Intent intent = new Intent(MainActivity.this, NativePlayerActivity.class);
                 intent.putExtra(NativePlayerActivity.EXTRA_URL, url);
                 intent.putExtra(NativePlayerActivity.EXTRA_TITLE, title);
                 intent.putExtra(NativePlayerActivity.EXTRA_USER_AGENT, userAgent);
-                startActivity(intent);
+                intent.putExtra(NativePlayerActivity.EXTRA_KIND, kind);
+                intent.putExtra(NativePlayerActivity.EXTRA_POSITION, (long) (Math.max(0, positionSeconds) * 1000));
+                intent.putExtra(NativePlayerActivity.EXTRA_CHANNEL_ID, channelId);
+                startActivityForResult(intent, PLAYBACK_REQUEST);
             });
         }
 
@@ -148,6 +166,9 @@ public class MainActivity extends BridgeActivity {
             String targetIdOrControlUrl,
             String streamUrl,
             String title,
+            String kind,
+            String userAgent,
+            double positionSeconds,
             String callbackName
         ) {
             castExecutor.execute(() -> AndroidCastManager.castToDevice(
@@ -156,6 +177,9 @@ public class MainActivity extends BridgeActivity {
                 targetIdOrControlUrl,
                 streamUrl,
                 title,
+                kind,
+                userAgent,
+                (long) (Math.max(0, positionSeconds) * 1000),
                 (ok, message) -> {
                     JSONObject result = new JSONObject();
                     try {

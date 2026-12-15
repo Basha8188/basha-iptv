@@ -9,11 +9,19 @@ export const EpgGuideView: React.FC = () => {
   const playlists = useAppStore((s) => s.playlists);
   const epgPrograms = useAppStore((s) => s.epgPrograms);
   const loadEpgFromUrl = useAppStore((s) => s.loadEpgFromUrl);
+  const showToast = useAppStore((s) => s.showToast);
   const playChannel = useAppStore((s) => s.playChannel);
 
   const activePlaylist = playlists.find((p) => p.id === activePlaylistId);
   const [epgUrlInput, setEpgUrlInput] = useState(activePlaylist?.epgUrl || '');
   const [channels, setChannels] = useState<ChannelItem[]>([]);
+  const [channelLimit, setChannelLimit] = useState(100);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
+  useEffect(() => setChannelLimit(100), [activePlaylistId]);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -21,18 +29,17 @@ export const EpgGuideView: React.FC = () => {
   }, [activePlaylist?.epgUrl]);
 
   useEffect(() => {
-    if (!activePlaylistId) return;
-    db.channels
-      .where('[playlistId+kind]')
-      .equals([activePlaylistId, 'live'])
-      .limit(100)
-      .toArray()
-      .then(setChannels);
-  }, [activePlaylistId]);
+    if (!activePlaylistId) { setChannels([]); return; }
+    let current = true;
+    void db.channels.where('[playlistId+kind]').equals([activePlaylistId, 'live'])
+      .limit(channelLimit).toArray().then(items => { if (current) setChannels(items); });
+    return () => { current = false; };
+  }, [activePlaylistId, channelLimit, playlists]);
 
   const programsByChannel = useMemo(() => {
     const map = new Map<string, EpgProgram[]>();
-    for (const p of epgPrograms) {
+    const scoped = epgPrograms.filter(program => program.playlistId === activePlaylistId);
+    for (const p of scoped.length ? scoped : epgPrograms.filter(program => !program.playlistId)) {
       const list = map.get(p.channelId) || [];
       list.push(p);
       map.set(p.channelId, list);
@@ -41,14 +48,16 @@ export const EpgGuideView: React.FC = () => {
       list.sort((a, b) => a.start - b.start);
     }
     return map;
-  }, [epgPrograms]);
+  }, [activePlaylistId, epgPrograms]);
 
   const handleSyncEpg = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!epgUrlInput.trim()) return;
+    if (!activePlaylistId || !epgUrlInput.trim()) return;
     setLoading(true);
     try {
-      await loadEpgFromUrl(epgUrlInput.trim());
+      await loadEpgFromUrl(epgUrlInput.trim(), activePlaylistId);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'تعذر تحميل دليل البرامج');
     } finally {
       setLoading(false);
     }
@@ -56,8 +65,6 @@ export const EpgGuideView: React.FC = () => {
 
   const fmtHour = (ms: number) =>
     new Date(ms).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
-
-  const now = Date.now();
 
   return (
     <div className="h-full flex flex-col gap-4 p-3 sm:p-5 overflow-hidden">
@@ -97,6 +104,9 @@ export const EpgGuideView: React.FC = () => {
       </div>
 
       <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+        {channels.length === channelLimit && (
+          <button onClick={() => setChannelLimit(limit => limit + 100)} className="rounded-lg bg-white/10 px-3 py-2">عرض قنوات إضافية</button>
+        )}
         {channels.map((ch) => {
           const progs = ch.tvgId ? programsByChannel.get(ch.tvgId) || [] : [];
           return (

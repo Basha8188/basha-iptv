@@ -20,9 +20,11 @@ export async function castToChromecast(payload: CastPayload): Promise<CastResult
           media?: {
             MediaInfo: new (url: string, contentType: string) => {
               metadata?: unknown;
+              streamType?: string;
             };
-            LoadRequest: new (mediaInfo: unknown) => unknown;
+            LoadRequest: new (mediaInfo: unknown) => { currentTime?: number };
             GenericMediaMetadata: new () => { title?: string; images?: unknown[] };
+            StreamType?: { LIVE: string; BUFFERED: string };
           };
           Image?: new (url: string) => unknown;
           AutoJoinPolicy?: { ORIGIN_SCOPED: string };
@@ -43,7 +45,7 @@ export async function castToChromecast(payload: CastPayload): Promise<CastResult
       autoJoinPolicy: chromeCast.AutoJoinPolicy?.ORIGIN_SCOPED,
     });
 
-    await ctx.requestSession();
+    if (!ctx.getCurrentSession()) await ctx.requestSession();
     const session = ctx.getCurrentSession();
     if (!session) {
       return {
@@ -53,9 +55,16 @@ export async function castToChromecast(payload: CastPayload): Promise<CastResult
       };
     }
 
-    const contentType = payload.url.includes('.m3u8')
-      ? 'application/x-mpegurl'
-      : 'video/mp4';
+    const url = new URL(payload.url);
+    if (!['http:', 'https:'].includes(url.protocol)) throw new Error('رابط الفيديو غير صالح للكاست');
+    const path = url.pathname.toLowerCase();
+    if (/\.(ts|mkv)$/.test(path)) {
+      throw new Error('صيغة البث تحتاج HLS أو MP4 على Chromecast. جرّب DLNA لو الشاشة بتدعمه.');
+    }
+    const contentType = path.endsWith('.mpd') ? 'application/dash+xml'
+      : path.endsWith('.webm') ? 'video/webm'
+      : path.endsWith('.m3u8') || (payload.kind === 'live' && !/\.(mp4|m4v)$/.test(path))
+        ? 'application/x-mpegurl' : 'video/mp4';
     const mediaInfo = new chromeCast.media.MediaInfo(payload.url, contentType);
     const meta = new chromeCast.media.GenericMediaMetadata();
     meta.title = payload.title;
@@ -63,8 +72,10 @@ export async function castToChromecast(payload: CastPayload): Promise<CastResult
       meta.images = [new chromeCast.Image(payload.logo)];
     }
     mediaInfo.metadata = meta;
+    mediaInfo.streamType = payload.kind === 'live' ? chromeCast.media.StreamType?.LIVE : chromeCast.media.StreamType?.BUFFERED;
 
     const req = new chromeCast.media.LoadRequest(mediaInfo);
+    if (payload.kind !== 'live' && payload.position) req.currentTime = payload.position;
     await session.loadMedia(req);
 
     return {
@@ -128,21 +139,24 @@ export async function castViaRemotePlayback(videoEl: HTMLVideoElement | null): P
 
 export async function castToCompanionReceiver(
   targetAddress: string,
-  payload: CastPayload
+  payload: CastPayload,
+  code: string,
 ): Promise<CastResult> {
   const clean = targetAddress.trim().replace(/\/+$/, '');
   const base = /^https?:\/\//i.test(clean) ? clean : `http://${clean}`;
   try {
     const res = await fetch(`${base}/cast`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Basha-Code': code.trim() },
+      signal: AbortSignal.timeout(7000),
       body: JSON.stringify(payload),
     });
+    if (res.status === 403) return { ok: false, method: 'companion', message: 'افتح استقبال الكاست على الجهاز الثاني واكتب رمز الاقتران الظاهر عليه.' };
     if (!res.ok) throw new Error(`رفض الجهاز المستقبل (${res.status})`);
     return {
       ok: true,
       method: 'companion',
-      message: `تم إرسال "${payload.title}" إلى جهاز Basha IPTV على ${base}`,
+      message: `جهاز Basha IPTV استلم طلب تشغيل "${payload.title}"`,
     };
   } catch (err) {
     return {

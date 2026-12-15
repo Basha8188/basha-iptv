@@ -12,6 +12,8 @@ export const QrTransferModal: React.FC = () => {
 
   const [tab, setTab] = useState<'receive' | 'send'>('receive');
   const [localPairUrl, setLocalPairUrl] = useState<string | null>(null);
+  const [qrImgUrl, setQrImgUrl] = useState('');
+  const [receiverCode, setReceiverCode] = useState('');
   const [targetIp, setTargetIp] = useState(settings.companionCastTarget || '192.168.1.10:45890');
   const [selectedPlaylistId, setSelectedPlaylistId] = useState('');
   const [sendStatus, setSendStatus] = useState<string | null>(null);
@@ -19,26 +21,25 @@ export const QrTransferModal: React.FC = () => {
   const transferablePlaylists = playlists.filter((p) => p.type !== 'demo' && p.url);
 
   useEffect(() => {
-    if (!open) return;
-    if (transferablePlaylists[0] && !selectedPlaylistId) {
-      setSelectedPlaylistId(transferablePlaylists[0].id);
+    if (!selectedPlaylistId) {
+      const first = playlists.find(playlist => playlist.type !== 'demo' && playlist.url);
+      if (first) setSelectedPlaylistId(first.id);
     }
-    if (window.bashaDesktop?.getDeviceInfo) {
-      window.bashaDesktop.getDeviceInfo().then((info) => {
-        setLocalPairUrl(`http://${info.ip}:${info.castPort}/pair`);
-      });
-    } else {
-      setLocalPairUrl(`${window.location.origin}`);
-    }
-  }, [open, transferablePlaylists, selectedPlaylistId]);
+  }, [playlists, selectedPlaylistId]);
+
+  useEffect(() => {
+    if (!open || tab !== 'receive' || !window.bashaDesktop?.armReceiver) return;
+    let current = true;
+    void window.bashaDesktop.armReceiver().then(async info => {
+      const url = `http://${info.ip}:${info.castPort}/pair#code=${info.code}`;
+      const { default: QRCode } = await import('qrcode');
+      const image = await QRCode.toDataURL(url, { width: 220, margin: 2 });
+      if (current) { setLocalPairUrl(url); setQrImgUrl(image); }
+    }).catch(() => { if (current) setLocalPairUrl(null); });
+    return () => { current = false; };
+  }, [open, tab]);
 
   if (!open) return null;
-
-  const qrImgUrl = localPairUrl
-    ? `https://api.qrserver.com/v1/create-qr-code/?size=220x220&bgcolor=0b0d15&color=ffffff&data=${encodeURIComponent(
-        localPairUrl
-      )}`
-    : '';
 
   const handleBeamPlaylist = async () => {
     const pl = transferablePlaylists.find((p) => p.id === selectedPlaylistId);
@@ -53,7 +54,8 @@ export const QrTransferModal: React.FC = () => {
     try {
       const res = await fetch(`${base}/transfer-playlist`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Basha-Code': receiverCode },
+        signal: AbortSignal.timeout(75000),
         body: JSON.stringify({
           type: pl.type,
           name: pl.name,
@@ -63,6 +65,8 @@ export const QrTransferModal: React.FC = () => {
           macAddress: pl.macAddress,
         }),
       });
+      if (res.status === 403) { setSendStatus('رمز الاقتران غير صحيح أو انتهت صلاحيته.'); return; }
+      if (res.status === 422) { setSendStatus('الجهاز استلم الطلب لكن تعذر تفعيل الاشتراك.'); return; }
       if (!res.ok) throw new Error(`فشل الإرسال (${res.status})`);
       setSendStatus(`تم إرسال "${pl.name}" بنجاح إلى ${base}!`);
       showToast('تم نقل الاشتراك للشاشة بنجاح!');
@@ -72,7 +76,7 @@ export const QrTransferModal: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div role="dialog" aria-modal="true" aria-label="نقل اشتراك" className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="w-full max-w-md rounded-3xl glass-panel p-6 space-y-5 shadow-2xl">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -182,8 +186,12 @@ export const QrTransferModal: React.FC = () => {
               </div>
             </div>
 
+            <input value={receiverCode} onChange={event => setReceiverCode(event.target.value.replace(/\D/g, '').slice(0, 8))}
+              aria-label="رمز الاقتران" inputMode="numeric" placeholder="رمز الاقتران من الجهاز المستقبل"
+              className="w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm" />
             <button
               onClick={handleBeamPlaylist}
+              disabled={receiverCode.length !== 8}
               className="w-full py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold flex items-center justify-center gap-2 transition"
             >
               <CheckCircle2 className="w-4 h-4" />
