@@ -20,8 +20,6 @@ import {
   ListVideo,
   Heart,
   Monitor,
-  SkipBack,
-  SkipForward,
   AlertTriangle,
   Loader2,
   Sparkles,
@@ -32,6 +30,18 @@ import { useAppStore } from '../store/useAppStore';
 import { db } from '../db/database';
 import { isCapacitorNative, resolveStreamUrl } from '../services/streamProxy';
 import { loadSubtitleFileAsVttUrl } from '../services/subtitleUtils';
+
+const SEEK_SECONDS = 10;
+
+function SeekIcon({ forward }: { forward: boolean }) {
+  const Arrow = forward ? RotateCw : RotateCcw;
+  return (
+    <span aria-hidden="true" className="relative grid h-6 w-6 place-items-center">
+      <Arrow className="absolute inset-0 h-full w-full" />
+      <span className="mt-0.5 text-[8px] font-bold leading-none">{SEEK_SECONDS}</span>
+    </span>
+  );
+}
 
 interface VideoPlayerProps {
   channel: ChannelItem;
@@ -500,10 +510,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [compact, showSettingsMenu, showZapper]);
 
+  const seekBy = useCallback((seconds: number) => {
+    const video = videoRef.current;
+    if (!canSeek || !video || !Number.isFinite(video.duration)) return;
+    video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + seconds));
+    bumpControls();
+  }, [canSeek, bumpControls]);
+
   useEffect(() => {
     if (compact) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
+      const target = e.target as HTMLElement | null;
+      if (target?.tagName === 'INPUT' || (e.key === ' ' && target?.closest('button'))) return;
       const video = videoRef.current;
       if (!video) return;
 
@@ -529,15 +547,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           break;
         case 'ArrowRight':
           if (canSeek) {
-            video.currentTime = Math.min(video.duration || 0, video.currentTime + 10);
-          }
-          bumpControls();
+            e.preventDefault();
+            seekBy(SEEK_SECONDS);
+          } else bumpControls();
           break;
         case 'ArrowLeft':
           if (canSeek) {
-            video.currentTime = Math.max(0, video.currentTime - 10);
-          }
-          bumpControls();
+            e.preventDefault();
+            seekBy(-SEEK_SECONDS);
+          } else bumpControls();
           break;
         case 'Escape':
           if (showZapper) setShowZapper(false);
@@ -548,7 +566,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [compact, canSeek, showZapper, showSettingsMenu, bumpControls]);
+  }, [compact, canSeek, showZapper, showSettingsMenu, bumpControls, seekBy]);
 
   const togglePlay = () => {
     const video = videoRef.current;
@@ -724,7 +742,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       {buffering && !errorMsg && (
         <div className="absolute inset-0 flex items-center justify-center bg-black/40 pointer-events-none">
-          <div className="flex flex-col items-center gap-2">
+          <div className={`flex flex-col items-center gap-2 ${!compact && showControls ? '-translate-y-16' : ''}`}>
             <Loader2 className="w-10 h-10 text-violet-400 animate-spin" />
             {!compact && <span className="text-xs text-slate-300">جاري تحميل البث...</span>}
           </div>
@@ -767,17 +785,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
             <span className="text-xs font-bold text-white truncate">{channel.name}</span>
           </div>
-          <div className="flex shrink-0 items-center gap-1" onClick={event => event.stopPropagation()}>
+          <div dir="ltr" className="flex shrink-0 items-center gap-1" onClick={event => event.stopPropagation()}>
             {canSeek && (
-              <button aria-label="رجوع ١٠ ثوانٍ" className="rounded bg-black/75 px-2 py-1 text-xs"
-                onClick={() => { if (videoRef.current) videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 10); }}>−10</button>
+              <button aria-label="رجوع ١٠ ثوانٍ" className="rounded bg-black/75 p-1"
+                onClick={() => seekBy(-SEEK_SECONDS)}><SeekIcon forward={false} /></button>
             )}
             <button aria-label={playing ? 'إيقاف مؤقت' : 'تشغيل'} className="rounded bg-black/75 p-1.5" onClick={togglePlay}>
               {playing ? <Pause size={15} /> : <Play size={15} />}
             </button>
             {canSeek && (
-              <button aria-label="تقديم ١٠ ثوانٍ" className="rounded bg-black/75 px-2 py-1 text-xs"
-                onClick={() => { if (videoRef.current) videoRef.current.currentTime = Math.min(duration, videoRef.current.currentTime + 10); }}>+10</button>
+              <button aria-label="تقديم ١٠ ثوانٍ" className="rounded bg-black/75 p-1"
+                onClick={() => seekBy(SEEK_SECONDS)}><SeekIcon forward /></button>
             )}
           </div>
         </div>
@@ -867,9 +885,39 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             </div>
           </div>
 
+          {!errorMsg && (
+            <div dir="ltr" className="absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 items-center gap-3 sm:gap-5">
+              {canSeek && (
+                <button
+                  onClick={() => seekBy(-SEEK_SECONDS)}
+                  className="rounded-full bg-black/60 p-3 text-white transition hover:bg-black/80"
+                  aria-label="رجوع ١٠ ثوانٍ"
+                >
+                  <SeekIcon forward={false} />
+                </button>
+              )}
+              <button
+                onClick={togglePlay}
+                aria-label={playing ? 'إيقاف مؤقت' : 'تشغيل'}
+                className="rounded-full bg-white p-4 text-slate-950 transition hover:bg-violet-200"
+              >
+                {playing ? <Pause className="h-6 w-6" /> : <Play className="h-6 w-6" />}
+              </button>
+              {canSeek && (
+                <button
+                  onClick={() => seekBy(SEEK_SECONDS)}
+                  className="rounded-full bg-black/60 p-3 text-white transition hover:bg-black/80"
+                  aria-label="تقديم ١٠ ثوانٍ"
+                >
+                  <SeekIcon forward />
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="p-3 sm:p-5 bg-gradient-to-t from-black/90 via-black/55 to-transparent space-y-2.5">
             {canSeek && (
-              <div className="flex items-center gap-3 text-xs text-slate-300">
+              <div dir="ltr" className="flex items-center gap-3 text-xs text-slate-300">
                 <span className="font-mono">{formatTime(currentTime)}</span>
                 <input
                   type="range"
@@ -889,40 +937,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-1.5 sm:gap-2">
-                <button
-                  onClick={togglePlay}
-                  className="p-2 sm:p-2.5 rounded-xl bg-white text-slate-950 hover:bg-violet-200 transition"
-                >
-                  {playing ? (
-                    <Pause className="w-4 h-4 sm:w-5 sm:h-5" />
-                  ) : (
-                    <Play className="w-4 h-4 sm:w-5 sm:h-5" />
-                  )}
-                </button>
-
-                {canSeek && (
-                  <>
-                    <button
-                      onClick={() => {
-                        if (videoRef.current) videoRef.current.currentTime -= 10;
-                      }}
-                      className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
-                      title="-10s"
-                    >
-                      <SkipBack className="w-4 h-4" />
-                    </button>
-                    <button
-                      onClick={() => {
-                        if (videoRef.current) videoRef.current.currentTime += 10;
-                      }}
-                      className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white"
-                      title="+10s"
-                    >
-                      <SkipForward className="w-4 h-4" />
-                    </button>
-                  </>
-                )}
-
                 <button
                   onClick={() => {
                     if (!videoRef.current) return;

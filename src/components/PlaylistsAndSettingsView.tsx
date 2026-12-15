@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import type { LayoutMode } from '../types/iptv';
+import { APP_VERSION, checkForAppUpdate, type UpdateCheckResult } from '../services/updateService';
 
 export const PlaylistsView: React.FC = () => {
   const playlists = useAppStore((s) => s.playlists);
@@ -153,6 +154,25 @@ export const SettingsView: React.FC = () => {
 
   const [newPin, setNewPin] = useState(settings.parentalPin || '0000');
   const [backupPassword, setBackupPassword] = useState('');
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await checkForAppUpdate();
+      setUpdateInfo(res);
+      if (res.hasUpdate) {
+        showToast(`يتوفر إصدار جديد v${res.latestVersion}!`);
+      } else {
+        showToast(`أنت تستخدم أحدث إصدار (v${res.currentVersion})`);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'تعذر التحقق من التحديثات');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   const handleExport = async () => {
     try {
@@ -404,6 +424,53 @@ export const SettingsView: React.FC = () => {
             </label>
           </div>
         </div>
+      </div>
+      {/* App Version & Auto-Update Check */}
+      <div className="rounded-2xl glass-panel p-4 space-y-3">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <div>
+            <div className="text-sm font-bold text-white flex items-center gap-2">
+              <Zap className="w-4 h-4 text-violet-400" />
+              تحديثات التطبيق (Basha IPTV v{APP_VERSION})
+            </div>
+            <p className="text-[11px] text-slate-400">
+              تحقق من توفر إصدار أحدث لتحميل الـ APK مباشرة من GitHub Releases
+            </p>
+          </div>
+          <button
+            onClick={() => void handleCheckUpdate()}
+            disabled={checkingUpdate}
+            className="px-3.5 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 transition"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+            {checkingUpdate ? 'جاري الفحص...' : 'فحص التحديثات'}
+          </button>
+        </div>
+
+        {updateInfo && (
+          <div className="p-3 rounded-xl bg-black/30 border border-white/10 flex items-center justify-between flex-wrap gap-2 text-xs">
+            <div className="text-slate-200">
+              {updateInfo.hasUpdate ? (
+                <span className="text-emerald-300 font-bold">
+                  يتوفر إصدار جديد v{updateInfo.latestVersion} (الحالي v{updateInfo.currentVersion})
+                </span>
+              ) : (
+                <span>أنت على أحدث إصدار متاح (v{updateInfo.currentVersion})</span>
+              )}
+            </div>
+            {updateInfo.hasUpdate && updateInfo.downloadUrl && (
+              <a
+                href={updateInfo.downloadUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                تحميل التحديث
+              </a>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

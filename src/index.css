@@ -31,15 +31,26 @@
   }
 }
 
-/* Android TV D-Pad Focus Ring */
+/* Android TV & Keyboard D-Pad Focus Ring (works in all modes including Auto) */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+[tabindex="0"]:focus-visible {
+  outline: 2px solid #8b5cf6 !important;
+  outline-offset: 2px;
+  box-shadow: 0 0 18px rgba(139, 92, 246, 0.45);
+}
+
 .tv-mode button:focus-visible,
 .tv-mode a:focus-visible,
 .tv-mode input:focus-visible,
+.tv-mode select:focus-visible,
 .tv-mode [tabindex="0"]:focus-visible {
-  outline: 3px solid #8b5cf6 !important;
-  outline-offset: 2px;
+  outline: 3px solid #a78bfa !important;
+  outline-offset: 3px;
   transform: scale(1.03);
-  box-shadow: 0 0 24px rgba(139, 92, 246, 0.55);
+  box-shadow: 0 0 28px rgba(139, 92, 246, 0.65);
   transition: transform 120ms ease, box-shadow 120ms ease;
 }
 

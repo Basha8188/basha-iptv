@@ -14,11 +14,16 @@ import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Rational;
 import android.util.TypedValue;
+import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
@@ -33,9 +38,13 @@ import androidx.core.content.ContextCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.media3.common.C;
+import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.TrackSelectionOverride;
+import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
@@ -63,11 +72,21 @@ public class NativePlayerActivity extends AppCompatActivity {
     public static final String EXTRA_CHANNEL_ID = "stream_channel_id";
 
     private static final String ACTION_PIP_TOGGLE_PLAY = "com.bashasoftware.iptv.PIP_TOGGLE_PLAY";
+    private static final long SEEK_INCREMENT_MS = 10_000;
 
     private ExoPlayer player;
+    private DefaultTrackSelector trackSelector;
     private PlayerView playerView;
     private LinearLayout topBar;
     private TextView titleView;
+    private TextView hudPill;
+    private TextView unlockBtn;
+    private boolean screenLocked = false;
+    private int sleepTimerMinutes = 0;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private Runnable sleepTimerRunnable;
+    private Runnable hideHudRunnable;
+    private Runnable reconnectRunnable;
     private int resizeIndex = 0;
     private boolean isLandscape = true;
     private int retryAttempts = 0;
@@ -139,6 +158,8 @@ public class NativePlayerActivity extends AppCompatActivity {
         playerView.setControllerShowTimeoutMs(3800);
         playerView.setControllerAutoShow(true);
         playerView.setUseController(true);
+        playerView.setShowPreviousButton(false);
+        playerView.setShowNextButton(false);
         root.addView(playerView);
 
         // Sleek floating top bar (Back + Title + PiP + Cast + Aspect Ratio + Rotate)
@@ -212,11 +233,38 @@ public class NativePlayerActivity extends AppCompatActivity {
         });
         topBar.addView(aspectBtn);
 
+        TextView tracksBtn = makePillButton("⚙", Color.parseColor("#99000000"));
+        LinearLayout.LayoutParams tracksParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        tracksParams.setMarginStart(dp(6));
+        tracksBtn.setLayoutParams(tracksParams);
+        tracksBtn.setOnClickListener(v -> showTracksDialog());
+        topBar.addView(tracksBtn);
+
+        TextView sleepBtn = makePillButton("⏱", Color.parseColor("#99000000"));
+        LinearLayout.LayoutParams sleepParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        sleepParams.setMarginStart(dp(6));
+        sleepBtn.setLayoutParams(sleepParams);
+        sleepBtn.setOnClickListener(v -> showSleepTimerDialog());
+        topBar.addView(sleepBtn);
+
+        TextView lockBtn = makePillButton("🔓", Color.parseColor("#99000000"));
+        LinearLayout.LayoutParams lockParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        lockParams.setMarginStart(dp(6));
+        lockBtn.setLayoutParams(lockParams);
+        lockBtn.setOnClickListener(v -> setScreenLocked(true));
+        topBar.addView(lockBtn);
+
         TextView rotateBtn = makePillButton("↻", Color.parseColor("#99000000"));
         LinearLayout.LayoutParams rotParams = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        rotParams.setMarginStart(dp(8));
+        rotParams.setMarginStart(dp(6));
         rotateBtn.setLayoutParams(rotParams);
         rotateBtn.setOnClickListener(v -> {
             isLandscape = !isLandscape;
@@ -227,12 +275,40 @@ public class NativePlayerActivity extends AppCompatActivity {
         topBar.addView(rotateBtn);
 
         root.addView(topBar);
+
+        // Floating centered HUD pill for brightness / volume / double-tap seek feedback
+        hudPill = makePillButton("", Color.parseColor("#CC07080d"));
+        hudPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        hudPill.setPadding(dp(18), dp(10), dp(18), dp(10));
+        hudPill.setVisibility(View.GONE);
+        FrameLayout.LayoutParams hudParams = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        );
+        hudPill.setLayoutParams(hudParams);
+        root.addView(hudPill);
+
+        // Floating unlock button shown only when screen is locked
+        unlockBtn = makePillButton("🔒 فتح القفل", Color.parseColor("#CC7c3aed"));
+        unlockBtn.setVisibility(View.GONE);
+        FrameLayout.LayoutParams unlockParams = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP | Gravity.START
+        );
+        unlockParams.setMargins(dp(16), dp(16), dp(16), dp(16));
+        unlockBtn.setLayoutParams(unlockParams);
+        unlockBtn.setOnClickListener(v -> setScreenLocked(false));
+        root.addView(unlockBtn);
+
+        attachTouchGestures();
         setContentView(root);
 
         // Sync top bar visibility with PlayerView controller
         playerView.setControllerVisibilityListener(
             (PlayerView.ControllerVisibilityListener) visibility -> {
-                if (isInPipModeNow()) {
+                if (isInPipModeNow() || screenLocked) {
                     topBar.setVisibility(View.GONE);
                 } else {
                     topBar.setVisibility(visibility);
@@ -285,7 +361,7 @@ public class NativePlayerActivity extends AppCompatActivity {
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(30000);
 
-        DefaultTrackSelector trackSelector = new DefaultTrackSelector(this);
+        trackSelector = new DefaultTrackSelector(this);
         trackSelector.setParameters(
             trackSelector.buildUponParameters()
                 .setMaxVideoSizeSd() // cleared below
@@ -297,6 +373,8 @@ public class NativePlayerActivity extends AppCompatActivity {
         player = new ExoPlayer.Builder(this)
             .setMediaSourceFactory(new DefaultMediaSourceFactory(httpFactory))
             .setTrackSelector(trackSelector)
+            .setSeekBackIncrementMs(SEEK_INCREMENT_MS)
+            .setSeekForwardIncrementMs(SEEK_INCREMENT_MS)
             .build();
 
         playerView.setPlayer(player);
@@ -313,11 +391,26 @@ public class NativePlayerActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                if (playbackState == Player.STATE_READY) {
+                    retryAttempts = 0;
+                }
+            }
+
+            @Override
             public void onPlayerError(@NonNull PlaybackException error) {
-                if (retryAttempts < 2) {
+                if (retryAttempts < 4) {
                     retryAttempts++;
-                    player.prepare();
-                    player.play();
+                    long delayMs = retryAttempts == 1 ? 1500L : retryAttempts == 2 ? 3000L : 6000L;
+                    showHudPill("جاري إعادة الاتصال... (" + retryAttempts + "/4)");
+                    if (reconnectRunnable != null) uiHandler.removeCallbacks(reconnectRunnable);
+                    reconnectRunnable = () -> {
+                        if (player != null && !isFinishing() && !isDestroyed()) {
+                            player.prepare();
+                            player.play();
+                        }
+                    };
+                    uiHandler.postDelayed(reconnectRunnable, delayMs);
                 } else {
                     Toast.makeText(
                         NativePlayerActivity.this,
@@ -724,6 +817,7 @@ public class NativePlayerActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null);
         if (pipReceiverRegistered) {
             try { unregisterReceiver(pipActionReceiver); } catch (Exception ignored) {}
             pipReceiverRegistered = false;
@@ -734,5 +828,222 @@ public class NativePlayerActivity extends AppCompatActivity {
             player = null;
         }
         super.onDestroy();
+    }
+
+    private void showHudPill(String text) {
+        if (hudPill == null) return;
+        hudPill.setText(text);
+        hudPill.setVisibility(View.VISIBLE);
+        if (hideHudRunnable != null) uiHandler.removeCallbacks(hideHudRunnable);
+        hideHudRunnable = () -> {
+            if (hudPill != null) hudPill.setVisibility(View.GONE);
+        };
+        uiHandler.postDelayed(hideHudRunnable, 1200);
+    }
+
+    private void setScreenLocked(boolean locked) {
+        screenLocked = locked;
+        if (locked) {
+            topBar.setVisibility(View.GONE);
+            playerView.hideController();
+            playerView.setUseController(false);
+            unlockBtn.setVisibility(View.VISIBLE);
+            showHudPill("🔒 تم قفل الشاشة");
+        } else {
+            unlockBtn.setVisibility(View.GONE);
+            playerView.setUseController(true);
+            playerView.showController();
+            showHudPill("🔓 تم فتح القفل");
+        }
+    }
+
+    private void attachTouchGestures() {
+        AudioManager audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        final float[] startY = { 0f };
+        final float[] startBrightness = { 0.5f };
+        final int[] startVolume = { 0 };
+        final boolean[] dragging = { false };
+        final boolean[] isLeftSide = { false };
+
+        GestureDetector detector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override
+            public boolean onSingleTapConfirmed(@NonNull MotionEvent e) {
+                if (screenLocked) {
+                    unlockBtn.setVisibility(
+                        unlockBtn.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE
+                    );
+                    return true;
+                }
+                if (playerView.isControllerFullyVisible()) {
+                    playerView.hideController();
+                } else {
+                    playerView.showController();
+                }
+                return true;
+            }
+
+            @Override
+            public boolean onDoubleTap(@NonNull MotionEvent e) {
+                if (screenLocked || player == null || "live".equals(currentKind)) return false;
+                boolean physicalLeft = e.getX() < (playerView.getWidth() / 2f);
+                long cur = player.getCurrentPosition();
+                long dur = player.getDuration();
+                if (physicalLeft) {
+                    long target = Math.max(0L, cur - SEEK_INCREMENT_MS);
+                    player.seekTo(target);
+                    showHudPill("⏪ -10s");
+                } else {
+                    long target = dur > 0 ? Math.min(dur, cur + SEEK_INCREMENT_MS) : cur + SEEK_INCREMENT_MS;
+                    player.seekTo(target);
+                    showHudPill("⏩ +10s");
+                }
+                return true;
+            }
+        });
+
+        playerView.setOnTouchListener((v, event) -> {
+            if (isInPipModeNow()) return false;
+            detector.onTouchEvent(event);
+            if (screenLocked) return true;
+
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                startY[0] = event.getY();
+                dragging[0] = false;
+                isLeftSide[0] = event.getX() < (v.getWidth() / 2f);
+                float curBr = getWindow().getAttributes().screenBrightness;
+                startBrightness[0] = curBr < 0f ? 0.5f : curBr;
+                if (audioManager != null) {
+                    startVolume[0] = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+                }
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                float dy = startY[0] - event.getY();
+                int height = Math.max(1, v.getHeight());
+                if (!dragging[0] && Math.abs(dy) > dp(24)) {
+                    dragging[0] = true;
+                }
+                if (dragging[0]) {
+                    float delta = dy / (height * 0.65f);
+                    if (isLeftSide[0]) {
+                        float nextBr = Math.max(0.05f, Math.min(1f, startBrightness[0] + delta));
+                        WindowManager.LayoutParams lp = getWindow().getAttributes();
+                        lp.screenBrightness = nextBr;
+                        getWindow().setAttributes(lp);
+                        showHudPill("☀ " + Math.round(nextBr * 100) + "%");
+                    } else if (audioManager != null) {
+                        int maxVol = Math.max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                        int nextVol = Math.max(0, Math.min(maxVol, Math.round(startVolume[0] + delta * maxVol)));
+                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0);
+                        showHudPill("🔊 " + Math.round((nextVol * 100f) / maxVol) + "%");
+                    }
+                    return true;
+                }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (dragging[0]) {
+                    dragging[0] = false;
+                    return true;
+                }
+            }
+            return true;
+        });
+    }
+
+    private void showSleepTimerDialog() {
+        final int[] options = new int[] { 0, 15, 30, 45, 60 };
+        String[] labels = new String[] {
+            "إيقاف المؤقت" + (sleepTimerMinutes == 0 ? " ✓" : ""),
+            "15 دقيقة" + (sleepTimerMinutes == 15 ? " ✓" : ""),
+            "30 دقيقة" + (sleepTimerMinutes == 30 ? " ✓" : ""),
+            "45 دقيقة" + (sleepTimerMinutes == 45 ? " ✓" : ""),
+            "60 دقيقة" + (sleepTimerMinutes == 60 ? " ✓" : "")
+        };
+        new AlertDialog.Builder(this)
+            .setTitle("مؤقت النوم (Sleep Timer)")
+            .setItems(labels, (dialog, which) -> {
+                if (sleepTimerRunnable != null) {
+                    uiHandler.removeCallbacks(sleepTimerRunnable);
+                    sleepTimerRunnable = null;
+                }
+                sleepTimerMinutes = options[which];
+                if (sleepTimerMinutes == 0) {
+                    showHudPill("⏱ تم إلغاء مؤقت النوم");
+                } else {
+                    showHudPill("⏱ سيغلق البث بعد " + sleepTimerMinutes + " دقيقة");
+                    sleepTimerRunnable = () -> {
+                        if (player != null) player.pause();
+                        Toast.makeText(this, "انتهى مؤقت النوم — تم إيقاف البث", Toast.LENGTH_LONG).show();
+                        finish();
+                    };
+                    uiHandler.postDelayed(sleepTimerRunnable, sleepTimerMinutes * 60_000L);
+                }
+            })
+            .setNegativeButton("إغلاق", null)
+            .show();
+    }
+
+    private void showTracksDialog() {
+        if (player == null || trackSelector == null) return;
+        String[] categories = new String[] { "جودة الفيديو (Quality)", "لغة الصوت (Audio)", "الترجمة (Subtitles)" };
+        new AlertDialog.Builder(this)
+            .setTitle("إعدادات البث والمسارات")
+            .setItems(categories, (d, which) -> {
+                if (which == 0) showTrackPickerForType(C.TRACK_TYPE_VIDEO, "جودة الفيديو");
+                else if (which == 1) showTrackPickerForType(C.TRACK_TYPE_AUDIO, "لغة الصوت");
+                else showTrackPickerForType(C.TRACK_TYPE_TEXT, "الترجمة");
+            })
+            .setNegativeButton("إغلاق", null)
+            .show();
+    }
+
+    private void showTrackPickerForType(int trackType, String dialogTitle) {
+        if (player == null || trackSelector == null) return;
+        Tracks tracks = player.getCurrentTracks();
+        List<String> labels = new ArrayList<>();
+        List<Tracks.Group> groups = new ArrayList<>();
+        List<Integer> trackIndices = new ArrayList<>();
+
+        labels.add(trackType == C.TRACK_TYPE_TEXT ? "إيقاف الترجمة (Off)" : "تلقائي (Auto)");
+        groups.add(null);
+        trackIndices.add(-1);
+
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != trackType) continue;
+            for (int i = 0; i < group.length; i++) {
+                if (!group.isTrackSupported(i)) continue;
+                Format fmt = group.getTrackFormat(i);
+                String label;
+                if (trackType == C.TRACK_TYPE_VIDEO) {
+                    String res = fmt.height > 0 ? (fmt.height + "p") : "Video";
+                    String kbps = fmt.bitrate > 0 ? (" • " + (fmt.bitrate / 1000) + " kbps") : "";
+                    label = res + kbps;
+                } else {
+                    String lang = fmt.language != null ? fmt.language.toUpperCase() : "Track " + (labels.size());
+                    label = (fmt.label != null && !fmt.label.isEmpty()) ? (fmt.label + " (" + lang + ")") : lang;
+                }
+                if (group.isTrackSelected(i)) label += " ✓";
+                labels.add(label);
+                groups.add(group);
+                trackIndices.add(i);
+            }
+        }
+
+        new AlertDialog.Builder(this)
+            .setTitle(dialogTitle)
+            .setItems(labels.toArray(new String[0]), (dialog, which) -> {
+                DefaultTrackSelector.Parameters.Builder builder = trackSelector.buildUponParameters();
+                if (which == 0) {
+                    builder.clearOverridesOfType(trackType);
+                    builder.setTrackTypeDisabled(trackType, trackType == C.TRACK_TYPE_TEXT);
+                } else {
+                    Tracks.Group chosenGroup = groups.get(which);
+                    int idx = trackIndices.get(which);
+                    builder.setTrackTypeDisabled(trackType, false);
+                    builder.setOverrideForType(new TrackSelectionOverride(chosenGroup.getMediaTrackGroup(), idx));
+                }
+                trackSelector.setParameters(builder);
+                showHudPill(labels.get(which).replace(" ✓", ""));
+            })
+            .setNegativeButton("إلغاء", null)
+            .show();
     }
 }

@@ -185,6 +185,18 @@ function iptvProxyPlugin(): Plugin {
 export default defineConfig({
   plugins: [react(), tailwindcss(), iptvProxyPlugin()],
   base: './',
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-react': ['react', 'react-dom', 'zustand'],
+          'vendor-media': ['hls.js', 'mpegts.js'],
+          'vendor-data': ['dexie', 'qrcode'],
+          'vendor-icons': ['lucide-react'],
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     host: '127.0.0.1',
