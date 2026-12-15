@@ -52,14 +52,20 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
   };
 
   const latestVersion = (data.tag_name || data.name || APP_VERSION).replace(/^v/i, '').trim();
-  const apkAsset = data.assets?.find((a) => a.name?.toLowerCase().endsWith('.apk'));
+  const isAndroid = Boolean(window.BashaAndroid) || /Android/i.test(navigator.userAgent);
+  const isWindows = !isAndroid && /Windows/i.test(navigator.userAgent);
+  const assets = data.assets ?? [];
+  const installer = isAndroid
+    ? assets.find((asset) => /\.apk$/i.test(asset.name ?? '') && !/debug/i.test(asset.name ?? ''))
+      ?? assets.find((asset) => /\.apk$/i.test(asset.name ?? ''))
+    : isWindows ? assets.find((asset) => /\.exe$/i.test(asset.name ?? '')) : undefined;
 
   return {
     hasUpdate: compareSemver(latestVersion, APP_VERSION) > 0,
     currentVersion: APP_VERSION,
     latestVersion,
     releaseNotes: data.body?.trim(),
-    downloadUrl: apkAsset?.browser_download_url || data.html_url || releasePageUrl,
+    downloadUrl: installer?.browser_download_url || data.html_url || releasePageUrl,
     releasePageUrl: data.html_url || releasePageUrl,
   };
 }

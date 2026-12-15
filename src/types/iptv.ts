@@ -152,6 +152,7 @@ export interface PlaylistTransferPayload {
 declare global {
   interface Window {
     BashaAndroid?: {
+      isTelevision?: () => boolean;
       openNativePlayer: (url: string, title: string, userAgent: string, kind: MediaKind, position: number, channelId: string) => void;
       setLandscape: (landscape: boolean) => void;
       discoverTvsAsync?: (callbackName: string) => void;

@@ -158,7 +158,8 @@ export default function App() {
       .then(setZapperList);
   }, [activePlaylistId]);
 
-  const autoTv = /Android TV|Google TV|BRAVIA|SHIELD|AFT[A-Z]|SmartTV/i.test(navigator.userAgent);
+  const autoTv = window.BashaAndroid?.isTelevision?.()
+    || /Android TV|Google TV|BRAVIA|SHIELD|AFT[A-Z]|SmartTV/i.test(navigator.userAgent);
   const isTvMode = settings.layoutMode === 'tv' || settings.layoutMode === 'auto' && autoTv;
   const fixedDesktop = isTvMode || settings.layoutMode === 'desktop';
   const fixedMobile = settings.layoutMode === 'mobile';

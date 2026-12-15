@@ -1,7 +1,9 @@
 package com.bashasoftware.iptv;
 
+import android.app.UiModeManager;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.view.View;
@@ -115,6 +117,12 @@ public class MainActivity extends BridgeActivity {
     }
 
     public class BashaAndroidBridge {
+        @JavascriptInterface
+        public boolean isTelevision() {
+            UiModeManager mode = getSystemService(UiModeManager.class);
+            return mode != null && mode.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION;
+        }
+
         @JavascriptInterface
         public void openNativePlayer(String url, String title, String userAgent, String kind, double positionSeconds, String channelId) {
             runOnUiThread(() -> {
