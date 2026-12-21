@@ -140,6 +140,28 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [showStats, setShowStats] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const [pictureMode, setPictureMode] = useState<PictureMode>('normal');
+  const [autoNextDismissed, setAutoNextDismissed] = useState(false);
+
+  const nextEpisode = React.useMemo(() => {
+    if (compact || channel.kind !== 'series' || channelList.length < 2) return null;
+    const idx = channelList.findIndex((c) => c.id === channel.id);
+    return idx >= 0 && idx + 1 < channelList.length ? channelList[idx + 1] : null;
+  }, [compact, channel.id, channel.kind, channelList]);
+
+  useEffect(() => {
+    setAutoNextDismissed(false);
+  }, [channel.id]);
+
+  const remainingSec = duration > 60 ? Math.max(0, Math.ceil(duration - currentTime)) : Infinity;
+  const showAutoNext =
+    Boolean(nextEpisode) && !autoNextDismissed && remainingSec <= 15 && remainingSec > 0;
+
+  useEffect(() => {
+    if (!nextEpisode || autoNextDismissed || !onSelectChannel) return;
+    if (duration > 60 && duration - currentTime <= 0.8 && currentTime > 30) {
+      onSelectChannel(nextEpisode);
+    }
+  }, [nextEpisode, autoNextDismissed, onSelectChannel, duration, currentTime]);
 
   const [qualities, setQualities] = useState<QualityLevel[]>([]);
   const [currentQuality, setCurrentQuality] = useState(-1); // -1 = Auto
@@ -1214,6 +1236,28 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {showAutoNext && nextEpisode && onSelectChannel && (
+        <div className="absolute bottom-24 start-5 z-30 w-72 rounded-2xl glass-panel border border-violet-500/50 p-3.5 shadow-2xl space-y-2.5">
+          <div className="flex items-center justify-between text-[11px] font-bold text-violet-300">
+            <span>الحلقة التالية خلال {remainingSec} ث</span>
+            <button
+              onClick={() => setAutoNextDismissed(true)}
+              className="text-slate-400 hover:text-white"
+            >
+              إلغاء
+            </button>
+          </div>
+          <div className="text-xs font-extrabold text-white truncate">{nextEpisode.name}</div>
+          <button
+            onClick={() => onSelectChannel(nextEpisode)}
+            className="w-full py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            تشغيل الحلقة التالية الآن
+          </button>
         </div>
       )}
 

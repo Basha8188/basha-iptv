@@ -178,9 +178,9 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({ favoritesOnly = false })
                     key={ch.id}
                     tabIndex={0}
                     onClick={() => setPreviewChannel(ch)}
-                    onDoubleClick={() => playChannel(ch, true)}
+                    onDoubleClick={() => playChannel(ch, true, filtered)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') playChannel(ch, true);
+                      if (e.key === 'Enter') playChannel(ch, true, filtered);
                     }}
                     className={`group flex items-center gap-3 p-2.5 rounded-xl cursor-pointer transition border ${
                       isSelected
@@ -229,7 +229,7 @@ export const LiveTvView: React.FC<LiveTvViewProps> = ({ favoritesOnly = false })
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          playChannel(ch, true);
+                          playChannel(ch, true, filtered);
                         }}
                         title="تشغيل ملء الشاشة"
                         className="p-2 rounded-lg bg-violet-600/80 hover:bg-violet-500 text-white transition"

@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CalendarClock, Play, RefreshCw, Loader2 } from 'lucide-react';
+import { CalendarClock, Play, RefreshCw, Loader2, Bell, BellRing, History } from 'lucide-react';
 import { db } from '../db/database';
 import { useAppStore } from '../store/useAppStore';
+import { buildXtreamCatchupUrl } from '../services/xtreamClient';
 import type { ChannelItem, EpgProgram } from '../types/iptv';
 
 export const EpgGuideView: React.FC = () => {
@@ -11,6 +12,9 @@ export const EpgGuideView: React.FC = () => {
   const loadEpgFromUrl = useAppStore((s) => s.loadEpgFromUrl);
   const showToast = useAppStore((s) => s.showToast);
   const playChannel = useAppStore((s) => s.playChannel);
+  const reminders = useAppStore((s) => s.reminders);
+  const toggleReminder = useAppStore((s) => s.toggleReminder);
+  const reminderIds = useMemo(() => new Set(reminders.map((r) => r.id)), [reminders]);
 
   const activePlaylist = playlists.find((p) => p.id === activePlaylistId);
   const [epgUrlInput, setEpgUrlInput] = useState(activePlaylist?.epgUrl || '');
@@ -144,21 +148,36 @@ export const EpgGuideView: React.FC = () => {
                     لا تتوفر بيانات EPG لهذه القناة حاليًا
                   </div>
                 ) : (
-                  progs.slice(0, 6).map((p) => {
+                  progs.slice(0, 8).map((p) => {
                     const isLive = p.start <= now && p.end >= now;
+                    const isPast = p.end < now;
+                    const isUpcoming = p.start > now;
+                    const canCatchup =
+                      isPast &&
+                      Boolean(ch.catchupDays && ch.catchupDays > 0) &&
+                      Boolean(
+                        activePlaylist?.type === 'xtream' &&
+                          activePlaylist.url &&
+                          activePlaylist.username &&
+                          activePlaylist.password &&
+                          ch.streamId
+                      ) &&
+                      now - p.start <= (ch.catchupDays || 0) * 86_400_000;
+                    const remId = `${ch.id}_${p.start}`;
+                    const hasReminder = reminderIds.has(remId);
                     const pct = isLive
                       ? Math.min(100, Math.max(0, ((now - p.start) / (p.end - p.start)) * 100))
                       : 0;
                     return (
                       <div
                         key={p.id}
-                        className={`min-w-[220px] max-w-[260px] rounded-xl p-2.5 border space-y-1 ${
+                        className={`min-w-[230px] max-w-[270px] rounded-xl p-2.5 border space-y-1.5 ${
                           isLive
                             ? 'bg-violet-600/20 border-violet-500/50'
                             : 'bg-white/5 border-white/10'
                         }`}
                       >
-                        <div className="flex items-center justify-between text-[10px] text-slate-300 font-mono">
+                        <div className="flex items-center justify-between gap-1 text-[10px] text-slate-300 font-mono">
                           <span>
                             {fmtHour(p.start)} - {fmtHour(p.end)}
                           </span>
@@ -166,6 +185,60 @@ export const EpgGuideView: React.FC = () => {
                             <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-bold">
                               الآن
                             </span>
+                          )}
+                          {canCatchup && (
+                            <button
+                              onClick={() => {
+                                if (!activePlaylist?.url || !activePlaylist.username || !activePlaylist.password || !ch.streamId) return;
+                                const catchupUrl = buildXtreamCatchupUrl({
+                                  serverUrl: activePlaylist.url,
+                                  username: activePlaylist.username,
+                                  password: activePlaylist.password,
+                                  streamId: ch.streamId,
+                                  startMs: p.start,
+                                  endMs: p.end,
+                                });
+                                playChannel(
+                                  {
+                                    ...ch,
+                                    id: `${ch.id}_catchup_${p.start}`,
+                                    kind: 'movie',
+                                    name: `[إعادة] ${p.title} — ${ch.name}`,
+                                    url: catchupUrl,
+                                  },
+                                  true
+                                );
+                              }}
+                              className="px-2 py-0.5 rounded bg-cyan-600/30 hover:bg-cyan-600/50 border border-cyan-500/40 text-cyan-200 font-sans font-bold flex items-center gap-1"
+                              title="تشغيل إعادة البرنامج (Catch-Up)"
+                            >
+                              <History className="w-3 h-3" />
+                              إعادة
+                            </button>
+                          )}
+                          {isUpcoming && (
+                            <button
+                              onClick={() =>
+                                toggleReminder({
+                                  id: remId,
+                                  channelId: ch.id,
+                                  channelName: ch.name,
+                                  channelUrl: ch.url,
+                                  channelLogo: ch.logo,
+                                  programTitle: p.title,
+                                  start: p.start,
+                                })
+                              }
+                              className={`px-2 py-0.5 rounded font-sans font-bold flex items-center gap-1 transition ${
+                                hasReminder
+                                  ? 'bg-amber-500/30 border border-amber-400/50 text-amber-200'
+                                  : 'bg-white/10 hover:bg-white/20 text-slate-200'
+                              }`}
+                              title="تذكير قبل بداية البرنامج"
+                            >
+                              {hasReminder ? <BellRing className="w-3 h-3" /> : <Bell className="w-3 h-3" />}
+                              {hasReminder ? 'مُفعّل' : 'تذكير'}
+                            </button>
                           )}
                         </div>
                         <div className="text-xs font-bold text-white truncate">{p.title}</div>

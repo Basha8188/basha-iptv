@@ -417,19 +417,19 @@ export const VodGridView: React.FC<VodGridViewProps> = ({ kind }) => {
                     <p className="text-xs text-slate-400">لا توجد حلقات متاحة لهذا المسلسل.</p>
                   ) : (
                     <div className="space-y-1.5">
-                      {episodes.map((ep) => (
+                      {episodes.map((ep) => {
+                        const episodeQueue: ChannelItem[] = episodes.map((item) => ({
+                          ...selectedItem,
+                          id: `${selectedItem.id}_${item.id}`,
+                          name: `${selectedItem.name} — S${item.season}E${item.episodeNum}`,
+                          url: item.url,
+                        }));
+                        const targetEp = episodeQueue.find((x) => x.id === `${selectedItem.id}_${ep.id}`)!;
+                        return (
                         <button
                           key={ep.id}
                           onClick={() => {
-                            playChannel(
-                              {
-                                ...selectedItem,
-                                id: `${selectedItem.id}_${ep.id}`,
-                                name: `${selectedItem.name} — S${ep.season}E${ep.episodeNum}`,
-                                url: ep.url,
-                              },
-                              true
-                            );
+                            playChannel(targetEp, true, episodeQueue);
                             setSelectedItem(null);
                           }}
                           className="w-full flex items-center justify-between gap-3 p-3 rounded-xl bg-white/5 hover:bg-violet-600/25 border border-white/10 text-start transition"
@@ -446,7 +446,8 @@ export const VodGridView: React.FC<VodGridViewProps> = ({ kind }) => {
                           </div>
                           <Play className="w-4 h-4 text-violet-400 shrink-0" />
                         </button>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>

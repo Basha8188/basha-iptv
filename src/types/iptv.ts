@@ -6,6 +6,19 @@ export type LayoutMode = 'auto' | 'desktop' | 'tv' | 'mobile';
 
 export type AspectRatioMode = 'contain' | 'cover' | 'fill' | '16:9' | '4:3';
 
+export type ProfileMode = 'main' | 'kids';
+
+export interface ProgramReminder {
+  id: string;
+  channelId: string;
+  channelName: string;
+  channelUrl: string;
+  channelLogo?: string;
+  programTitle: string;
+  start: number;
+  triggered?: boolean;
+}
+
 export interface PlaylistSource {
   id: string;
   name: string;
@@ -100,6 +113,7 @@ export interface SubtitleSettings {
 export interface AppSettings {
   language: 'ar' | 'en';
   layoutMode: LayoutMode;
+  profileMode?: ProfileMode;
   useProxy: boolean;
   customUserAgent: string;
   autoReconnect: boolean;
@@ -153,6 +167,7 @@ declare global {
   interface Window {
     BashaAndroid?: {
       isTelevision?: () => boolean;
+      setNativeChannelQueue?: (queueJson: string, currentIndex: number) => void;
       openNativePlayer: (url: string, title: string, userAgent: string, kind: MediaKind, position: number, channelId: string) => void;
       setLandscape: (landscape: boolean) => void;
       discoverTvsAsync?: (callbackName: string) => void;

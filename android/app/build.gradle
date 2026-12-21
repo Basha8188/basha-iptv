@@ -20,8 +20,8 @@ android {
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         def runNum = System.getenv("GITHUB_RUN_NUMBER")?.toInteger() ?: 10
-        versionCode 250000 + runNum
-        versionName "2.5.${runNum}"
+        versionCode 260000 + runNum
+        versionName "2.6.${runNum}"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'

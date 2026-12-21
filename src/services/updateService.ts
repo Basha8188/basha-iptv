@@ -1,4 +1,4 @@
-export const APP_VERSION = '2.5.0';
+export const APP_VERSION = '2.6.0';
 export const GITHUB_REPO = 'Basha8188/basha-iptv';
 
 export interface UpdateCheckResult {

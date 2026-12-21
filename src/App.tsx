@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Home,
   Tv,
   Film,
   Clapperboard,
@@ -16,10 +17,12 @@ import {
   Minus,
   Square,
   X,
+  Bell,
 } from 'lucide-react';
 import { useAppStore, type NavTab } from './store/useAppStore';
 import { db } from './db/database';
-import type { ChannelItem, GoogleCastCommand, GoogleCastStatus } from './types/iptv';
+import type { ChannelItem, GoogleCastCommand, GoogleCastStatus, ProgramReminder } from './types/iptv';
+import { HomeDashboardView } from './components/HomeDashboardView';
 import { LiveTvView } from './components/LiveTvView';
 import { VodGridView } from './components/VodGridView';
 import { MultiViewScreen } from './components/MultiViewScreen';
@@ -32,6 +35,7 @@ import { ParentalPinModal } from './components/ParentalPinModal';
 import { QrTransferModal } from './components/QrTransferModal';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
+  { id: 'home', label: 'الرئيسية', icon: <Home className="w-5 h-5" /> },
   { id: 'live', label: 'البث المباشر', icon: <Tv className="w-5 h-5" /> },
   { id: 'movies', label: 'الأفلام', icon: <Film className="w-5 h-5" /> },
   { id: 'series', label: 'المسلسلات', icon: <Clapperboard className="w-5 h-5" /> },
@@ -43,11 +47,11 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
 ];
 
 const EN_NAV_LABELS: Record<NavTab, string> = {
-  live: 'Live TV', movies: 'Movies', series: 'Series', multiview: 'Multi-View',
+  home: 'Home', live: 'Live TV', movies: 'Movies', series: 'Series', multiview: 'Multi-View',
   epg: 'TV guide', favorites: 'Favorites', playlists: 'Playlists', settings: 'Settings',
 };
 
-const MOBILE_NAV_TABS: NavTab[] = ['live', 'movies', 'series', 'playlists', 'settings'];
+const MOBILE_NAV_TABS: NavTab[] = ['home', 'live', 'movies', 'series', 'settings'];
 
 export default function App() {
   const init = useAppStore((s) => s.init);
@@ -59,7 +63,11 @@ export default function App() {
   const globalSearch = useAppStore((s) => s.globalSearch);
   const setGlobalSearch = useAppStore((s) => s.setGlobalSearch);
   const activeChannel = useAppStore((s) => s.activeChannel);
+  const playbackQueue = useAppStore((s) => s.playbackQueue);
+  const reminders = useAppStore((s) => s.reminders);
+  const markReminderTriggered = useAppStore((s) => s.markReminderTriggered);
   const playerOpen = useAppStore((s) => s.playerOpen);
+  const [dueReminder, setDueReminder] = useState<ProgramReminder | null>(null);
   const closePlayer = useAppStore((s) => s.closePlayer);
   const playChannel = useAppStore((s) => s.playChannel);
   const playCastPayload = useAppStore((s) => s.playCastPayload);
@@ -147,6 +155,22 @@ export default function App() {
     window.addEventListener('basha:native-progress', save);
     return () => window.removeEventListener('basha:native-progress', save);
   }, []);
+
+  useEffect(() => {
+    const check = () => {
+      const now = Date.now();
+      const due = reminders.find(
+        (r) => !r.triggered && r.start <= now + 5 * 60_000 && r.start >= now - 15 * 60_000
+      );
+      if (due) {
+        markReminderTriggered(due.id);
+        setDueReminder(due);
+      }
+    };
+    check();
+    const timer = window.setInterval(check, 30_000);
+    return () => window.clearInterval(timer);
+  }, [reminders, markReminderTriggered]);
 
   useEffect(() => {
     if (!activePlaylistId) { setZapperList([]); return; }
@@ -401,6 +425,7 @@ export default function App() {
 
         {/* Active View */}
         <main className="flex-1 min-h-0 overflow-hidden">
+          {activeTab === 'home' && <HomeDashboardView />}
           {activeTab === 'live' && <LiveTvView />}
           {activeTab === 'favorites' && <LiveTvView favoritesOnly />}
           {activeTab === 'movies' && <VodGridView kind="movie" />}
@@ -432,14 +457,59 @@ export default function App() {
         </nav>
       </div>
 
+      {/* EPG Match / Program Reminder Banner */}
+      {dueReminder && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md rounded-2xl bg-[#121426]/95 border border-amber-500/50 p-3.5 shadow-2xl flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-amber-500/20 text-amber-300 flex items-center justify-center shrink-0">
+              <Bell className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-extrabold text-amber-300">تذكير برنامج / مباراة الآن!</div>
+              <div className="text-xs font-bold text-white truncate">{dueReminder.programTitle}</div>
+              <div className="text-[10px] text-slate-300 truncate">{dueReminder.channelName}</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={() => {
+                playChannel(
+                  {
+                    id: dueReminder.channelId,
+                    playlistId: activePlaylistId || 'reminder',
+                    kind: 'live',
+                    name: dueReminder.channelName,
+                    normalizedName: dueReminder.channelName.toLowerCase(),
+                    group: 'Reminders',
+                    logo: dueReminder.channelLogo,
+                    url: dueReminder.channelUrl,
+                  },
+                  true
+                );
+                setDueReminder(null);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold"
+            >
+              فتح القناة
+            </button>
+            <button
+              onClick={() => setDueReminder(null)}
+              className="p-1.5 rounded-xl hover:bg-white/10 text-slate-400"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Fullscreen Pro Video Player Modal */}
       {playerOpen && activeChannel && (
         <div className="fixed inset-0 z-40 bg-black">
           <VideoPlayer
             channel={activeChannel}
             onClose={closePlayer}
-            channelList={zapperList}
-            onSelectChannel={(ch) => playChannel(ch, true)}
+            channelList={playbackQueue.length > 1 ? playbackQueue : zapperList}
+            onSelectChannel={(ch) => playChannel(ch, true, playbackQueue.length > 1 ? playbackQueue : zapperList)}
             onVideoRef={setActiveVideoEl}
             castPreview={googleCast?.channelId === activeChannel.id && googleCast.phase !== 'IDLE'}
           />

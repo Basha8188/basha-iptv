@@ -49,6 +49,26 @@ function cleanBaseUrl(serverUrl: string): string {
   return base;
 }
 
+/**
+ * Builds an Xtream Codes Timeshift / Catch-Up playback URL for a past EPG program.
+ * Format: {base}/timeshift/{username}/{password}/{durationMin}/{YYYY-MM-DD:HH-mm}/{streamId}.ts
+ */
+export function buildXtreamCatchupUrl(params: {
+  serverUrl: string;
+  username: string;
+  password: string;
+  streamId: string | number;
+  startMs: number;
+  endMs: number;
+}): string {
+  const base = cleanBaseUrl(params.serverUrl);
+  const durationMin = Math.max(5, Math.round((params.endMs - params.startMs) / 60000));
+  const d = new Date(params.startMs);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const startStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}:${pad(d.getHours())}-${pad(d.getMinutes())}`;
+  return `${base}/timeshift/${encodeURIComponent(params.username)}/${encodeURIComponent(params.password)}/${durationMin}/${startStr}/${params.streamId}.ts`;
+}
+
 export async function syncXtreamPlaylist(
   params: {
     playlistId: string;

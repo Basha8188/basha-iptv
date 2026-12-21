@@ -23,6 +23,7 @@ import android.util.Rational;
 import android.util.TypedValue;
 import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
@@ -48,11 +49,15 @@ import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -70,6 +75,28 @@ public class NativePlayerActivity extends AppCompatActivity {
     public static final String EXTRA_POSITION = "stream_position";
     public static final String EXTRA_DURATION = "stream_duration";
     public static final String EXTRA_CHANNEL_ID = "stream_channel_id";
+    public static final String EXTRA_QUEUE_JSON = "stream_queue_json";
+    public static final String EXTRA_QUEUE_INDEX = "stream_queue_index";
+
+    private static class QueueEntry {
+        final String id;
+        final String name;
+        final String url;
+        final String kind;
+        final String group;
+        QueueEntry(String id, String name, String url, String kind, String group) {
+            this.id = id;
+            this.name = name;
+            this.url = url;
+            this.kind = kind;
+            this.group = group;
+        }
+    }
+
+    private final List<QueueEntry> channelQueue = new ArrayList<>();
+    private int currentQueueIndex = 0;
+    private TextView statsBadge;
+    private TextView zapperBtn;
 
     private static final String ACTION_PIP_TOGGLE_PLAY = "com.bashasoftware.iptv.PIP_TOGGLE_PLAY";
     private static final long SEEK_INCREMENT_MS = 10_000;
@@ -196,6 +223,28 @@ public class NativePlayerActivity extends AppCompatActivity {
         titleParams.setMargins(dp(10), 0, dp(10), 0);
         titleView.setLayoutParams(titleParams);
         topBar.addView(titleView);
+
+        // Live Stream Stats Badge (4K / 1080p • FPS)
+        statsBadge = makePillButton("", Color.parseColor("#881e1b4b"));
+        statsBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        statsBadge.setVisibility(View.GONE);
+        LinearLayout.LayoutParams statsParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        statsParams.setMarginEnd(dp(6));
+        statsBadge.setLayoutParams(statsParams);
+        topBar.addView(statsBadge);
+
+        // In-Player Channel / Episode Zapper button
+        zapperBtn = makePillButton("☰ القنوات", Color.parseColor("#CC4f46e5"));
+        LinearLayout.LayoutParams zapParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        zapParams.setMarginEnd(dp(6));
+        zapperBtn.setLayoutParams(zapParams);
+        zapperBtn.setVisibility(channelQueue.size() > 1 ? View.VISIBLE : View.GONE);
+        zapperBtn.setOnClickListener(v -> showChannelZapperDialog());
+        topBar.addView(zapperBtn);
 
         // Picture-in-Picture (Floating Mini-Player like YouTube)
         if (supportsPip()) {
@@ -351,7 +400,37 @@ public class NativePlayerActivity extends AppCompatActivity {
         initialPosition = "live".equals(currentKind) ? 0 : Math.max(0, intent.getLongExtra(EXTRA_POSITION, 0));
         currentTitle = (title != null && !title.isEmpty()) ? title : "Basha IPTV";
         currentUserAgent = (ua != null && !ua.isEmpty()) ? ua : "BashaIPTV/2.0 (SmartTV; Android TV)";
+        parseChannelQueue(intent);
+        if (zapperBtn != null) {
+            zapperBtn.setVisibility(channelQueue.size() > 1 ? View.VISIBLE : View.GONE);
+        }
         return true;
+    }
+
+    private void parseChannelQueue(Intent intent) {
+        String json = intent.getStringExtra(EXTRA_QUEUE_JSON);
+        if (json == null || json.isEmpty()) return;
+        channelQueue.clear();
+        try {
+            JSONArray arr = new JSONArray(json);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String qUrl = o.optString("url", "");
+                if (qUrl.isEmpty()) continue;
+                channelQueue.add(new QueueEntry(
+                    o.optString("id", ""),
+                    o.optString("name", "Channel"),
+                    qUrl,
+                    o.optString("kind", currentKind),
+                    o.optString("group", "")
+                ));
+            }
+            int idx = intent.getIntExtra(EXTRA_QUEUE_INDEX, 0);
+            currentQueueIndex = Math.max(0, Math.min(idx, Math.max(0, channelQueue.size() - 1)));
+        } catch (Exception ignored) {
+            channelQueue.clear();
+        }
     }
 
     private void initPlayer(String streamUrl, String userAgent) {
@@ -370,9 +449,15 @@ public class NativePlayerActivity extends AppCompatActivity {
                 .setPreferredTextLanguages("ar", "ara", "en", "eng")
         );
 
+        // Fast channel-zapping buffer tuning (starts playback noticeably quicker)
+        DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 45_000, 1_200, 2_500)
+            .build();
+
         player = new ExoPlayer.Builder(this)
             .setMediaSourceFactory(new DefaultMediaSourceFactory(httpFactory))
             .setTrackSelector(trackSelector)
+            .setLoadControl(loadControl)
             .setSeekBackIncrementMs(SEEK_INCREMENT_MS)
             .setSeekForwardIncrementMs(SEEK_INCREMENT_MS)
             .build();
@@ -388,12 +473,25 @@ public class NativePlayerActivity extends AppCompatActivity {
             @Override
             public void onVideoSizeChanged(@NonNull VideoSize videoSize) {
                 updatePipParams();
+                updateStatsBadge(videoSize);
             }
 
             @Override
             public void onPlaybackStateChanged(int playbackState) {
                 if (playbackState == Player.STATE_READY) {
                     retryAttempts = 0;
+                    if (player != null) updateStatsBadge(player.getVideoSize());
+                } else if (playbackState == Player.STATE_ENDED) {
+                    // Auto-Next Episode for Series!
+                    if ("series".equals(currentKind) && currentQueueIndex + 1 < channelQueue.size()) {
+                        QueueEntry nextEp = channelQueue.get(currentQueueIndex + 1);
+                        Toast.makeText(
+                            NativePlayerActivity.this,
+                            "جاري تشغيل الحلقة التالية: " + nextEp.name,
+                            Toast.LENGTH_LONG
+                        ).show();
+                        switchToQueueIndex(currentQueueIndex + 1);
+                    }
                 }
             }
 
@@ -1045,5 +1143,80 @@ public class NativePlayerActivity extends AppCompatActivity {
             })
             .setNegativeButton("إلغاء", null)
             .show();
+    }
+
+    private void updateStatsBadge(VideoSize vs) {
+        if (statsBadge == null || vs == null || vs.height <= 0) return;
+        String res = vs.height >= 2000 ? "4K"
+            : vs.height >= 1400 ? "2K"
+            : vs.height >= 1000 ? "1080p"
+            : vs.height >= 700 ? "720p"
+            : (vs.height + "p");
+        String fpsText = "";
+        if (player != null && player.getVideoFormat() != null && player.getVideoFormat().frameRate > 0) {
+            fpsText = " • " + Math.round(player.getVideoFormat().frameRate) + "fps";
+        }
+        statsBadge.setText(res + fpsText);
+        statsBadge.setVisibility(View.VISIBLE);
+    }
+
+    private void switchToQueueIndex(int index) {
+        if (channelQueue.isEmpty() || index < 0 || index >= channelQueue.size()) return;
+        savePlaybackProgress();
+        currentQueueIndex = index;
+        QueueEntry entry = channelQueue.get(index);
+        currentUrl = entry.url;
+        currentTitle = entry.name;
+        currentKind = entry.kind;
+        channelId = entry.id;
+        initialPosition = 0;
+        retryAttempts = 0;
+        if (titleView != null) titleView.setText(currentTitle);
+        if (statsBadge != null) statsBadge.setVisibility(View.GONE);
+        showHudPill("📺 " + currentTitle);
+        if (player != null) {
+            setPlaybackItem(currentUrl, 0);
+            updateSeekButtons();
+            player.prepare();
+            player.setPlayWhenReady(true);
+        }
+    }
+
+    private void showChannelZapperDialog() {
+        if (channelQueue.isEmpty()) return;
+        String[] labels = new String[channelQueue.size()];
+        for (int i = 0; i < channelQueue.size(); i++) {
+            QueueEntry e = channelQueue.get(i);
+            labels[i] = (i == currentQueueIndex ? "▶ " : "") + (i + 1) + ". " + e.name;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("series".equals(currentKind) ? "حلقات المسلسل" : "تبديل سريع للقنوات (" + channelQueue.size() + ")")
+            .setSingleChoiceItems(labels, currentQueueIndex, (dialog, which) -> {
+                dialog.dismiss();
+                if (which != currentQueueIndex) {
+                    switchToQueueIndex(which);
+                }
+            })
+            .setNegativeButton("إغلاق", null)
+            .show();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (channelQueue.size() > 1 && !screenLocked) {
+            if (keyCode == KeyEvent.KEYCODE_CHANNEL_UP
+                || (keyCode == KeyEvent.KEYCODE_DPAD_UP && !playerView.isControllerFullyVisible())) {
+                int nextIdx = (currentQueueIndex + 1) % channelQueue.size();
+                switchToQueueIndex(nextIdx);
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN
+                || (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && !playerView.isControllerFullyVisible())) {
+                int prevIdx = (currentQueueIndex - 1 + channelQueue.size()) % channelQueue.size();
+                switchToQueueIndex(prevIdx);
+                return true;
+            }
+        }
+        return super.onKeyDown(keyCode, event);
     }
 }

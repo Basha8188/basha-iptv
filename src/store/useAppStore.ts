@@ -14,10 +14,12 @@ import type {
   EpgProgram,
   PlaylistSource,
   PlaylistTransferPayload,
+  ProgramReminder,
   WatchHistoryItem,
 } from '../types/iptv';
 
 export type NavTab =
+  | 'home'
   | 'live'
   | 'movies'
   | 'series'
@@ -28,12 +30,14 @@ export type NavTab =
   | 'settings';
 
 const SETTINGS_KEY = 'basha_iptv_settings_v1';
+const REMINDERS_KEY = 'basha_iptv_reminders_v1';
 const LEGACY_MIGRATION_KEY = 'basha-electron-origin-migrated';
 let legacyMigration: Promise<void> | undefined;
 
 const DEFAULT_SETTINGS: AppSettings = {
   language: 'ar',
   layoutMode: 'auto',
+  profileMode: 'main',
   useProxy: true,
   customUserAgent: 'BashaIPTV/1.0 (SmartTV; Android TV)',
   autoReconnect: true,
@@ -75,6 +79,25 @@ function persistSettings(settings: AppSettings) {
   }
 }
 
+function loadReminders(): ProgramReminder[] {
+  try {
+    const raw = localStorage.getItem(REMINDERS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistReminders(reminders: ProgramReminder[]) {
+  try {
+    localStorage.setItem(REMINDERS_KEY, JSON.stringify(reminders));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 interface AppState {
   initialized: boolean;
   activeTab: NavTab;
@@ -87,7 +110,9 @@ interface AppState {
 
   // Player state
   activeChannel: ChannelItem | null;
+  playbackQueue: ChannelItem[];
   playerOpen: boolean;
+  reminders: ProgramReminder[];
   multiViewChannels: (ChannelItem | null)[];
   multiViewLayout: '2x2' | '2x1' | '1+2';
   multiViewActiveAudioIndex: number;
@@ -120,10 +145,13 @@ interface AppState {
   toggleHiddenGroup: (group: string) => void;
 
   // Playback
-  playChannel: (channel: ChannelItem, openModal?: boolean) => void;
+  playChannel: (channel: ChannelItem, openModal?: boolean, queue?: ChannelItem[]) => void;
   closePlayer: () => void;
   playCastPayload: (payload: CastPayload) => void;
   recordWatchProgress: (channel: ChannelItem, position: number, duration: number) => Promise<void>;
+  toggleReminder: (reminder: ProgramReminder) => void;
+  removeReminder: (id: string) => void;
+  markReminderTriggered: (id: string) => void;
 
   // Multi-View
   setMultiViewSlot: (slotIndex: number, channel: ChannelItem | null) => void;
@@ -176,7 +204,7 @@ async function migrateLegacyStorage() {
 
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
-  activeTab: 'live',
+  activeTab: 'home',
   playlists: [],
   activePlaylistId: null,
   favoriteIds: new Set<string>(),
@@ -185,7 +213,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   settings: loadSettings(),
 
   activeChannel: null,
+  playbackQueue: [],
   playerOpen: false,
+  reminders: loadReminders(),
   multiViewChannels: [null, null, null, null],
   multiViewLayout: '2x2',
   multiViewActiveAudioIndex: 0,
@@ -308,21 +338,41 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ settings: next });
   },
 
-  playChannel: (channel, openModal = true) => {
+  playChannel: (channel, openModal = true, queue) => {
     const { settings, parentalUnlocked } = get();
+    const isKidsProfile = settings.profileMode === 'kids';
     const isLocked =
-      settings.parentalEnabled &&
-      !parentalUnlocked &&
-      (Boolean(channel.isAdult) || settings.hiddenGroups.includes(channel.group));
+      (isKidsProfile && Boolean(channel.isAdult)) ||
+      (settings.parentalEnabled &&
+        !parentalUnlocked &&
+        (Boolean(channel.isAdult) || settings.hiddenGroups.includes(channel.group)));
 
     if (isLocked) {
       set({ pendingProtectedChannel: channel });
       return;
     }
+    const nextQueue = queue && queue.length > 0 ? queue : get().playbackQueue;
     const resumePosition = channel.kind === 'live' ? 0 : get().history.find((item) => item.channelId === channel.id)?.position ?? 0;
     if (openModal && window.BashaAndroid?.openNativePlayer && channel.url) {
-      set({ activeChannel: channel, playerOpen: false });
+      set({ activeChannel: channel, playbackQueue: nextQueue, playerOpen: false });
       if (!resumePosition) void get().recordWatchProgress(channel, 0, 0);
+      if (window.BashaAndroid.setNativeChannelQueue && nextQueue.length > 1) {
+        const idx = Math.max(0, nextQueue.findIndex((c) => c.id === channel.id));
+        const start = Math.max(0, idx - 30);
+        const slice = nextQueue.slice(start, start + 80);
+        const compactQueue = slice.map((c) => ({
+          id: c.id,
+          name: c.name,
+          url: c.url,
+          kind: c.kind,
+          group: c.group,
+        }));
+        try {
+          window.BashaAndroid.setNativeChannelQueue(JSON.stringify(compactQueue), idx - start);
+        } catch {
+          // ignore bridge serialization issues
+        }
+      }
       window.BashaAndroid.openNativePlayer(
         channel.url,
         channel.name,
@@ -333,8 +383,30 @@ export const useAppStore = create<AppState>((set, get) => ({
       );
       return;
     }
-    set({ activeChannel: channel, playerOpen: openModal });
+    set({ activeChannel: channel, playbackQueue: nextQueue, playerOpen: openModal });
     if (!resumePosition) void get().recordWatchProgress(channel, 0, 0);
+  },
+
+  toggleReminder: (reminder) => {
+    const existing = get().reminders.find((r) => r.id === reminder.id);
+    const next = existing
+      ? get().reminders.filter((r) => r.id !== reminder.id)
+      : [...get().reminders, reminder].sort((a, b) => a.start - b.start);
+    persistReminders(next);
+    set({ reminders: next });
+    get().showToast(existing ? 'تم إلغاء التذكير' : `تم ضبط تذكير لـ "${reminder.programTitle}"`);
+  },
+
+  removeReminder: (id) => {
+    const next = get().reminders.filter((r) => r.id !== id);
+    persistReminders(next);
+    set({ reminders: next });
+  },
+
+  markReminderTriggered: (id) => {
+    const next = get().reminders.map((r) => (r.id === id ? { ...r, triggered: true } : r));
+    persistReminders(next);
+    set({ reminders: next });
   },
 
   closePlayer: () => set({ playerOpen: false }),

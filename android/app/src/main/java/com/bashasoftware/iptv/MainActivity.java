@@ -116,6 +116,9 @@ public class MainActivity extends BridgeActivity {
         } catch (Exception ignored) {}
     }
 
+    private volatile String pendingQueueJson = null;
+    private volatile int pendingQueueIndex = 0;
+
     public class BashaAndroidBridge {
         @JavascriptInterface
         public boolean isTelevision() {
@@ -124,7 +127,17 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public void setNativeChannelQueue(String queueJson, int currentIndex) {
+            pendingQueueJson = queueJson;
+            pendingQueueIndex = Math.max(0, currentIndex);
+        }
+
+        @JavascriptInterface
         public void openNativePlayer(String url, String title, String userAgent, String kind, double positionSeconds, String channelId) {
+            final String qJson = pendingQueueJson;
+            final int qIdx = pendingQueueIndex;
+            pendingQueueJson = null;
+            pendingQueueIndex = 0;
             runOnUiThread(() -> {
                 Intent intent = new Intent(MainActivity.this, NativePlayerActivity.class);
                 intent.putExtra(NativePlayerActivity.EXTRA_URL, url);
@@ -133,6 +146,10 @@ public class MainActivity extends BridgeActivity {
                 intent.putExtra(NativePlayerActivity.EXTRA_KIND, kind);
                 intent.putExtra(NativePlayerActivity.EXTRA_POSITION, (long) (Math.max(0, positionSeconds) * 1000));
                 intent.putExtra(NativePlayerActivity.EXTRA_CHANNEL_ID, channelId);
+                if (qJson != null && !qJson.isEmpty()) {
+                    intent.putExtra(NativePlayerActivity.EXTRA_QUEUE_JSON, qJson);
+                    intent.putExtra(NativePlayerActivity.EXTRA_QUEUE_INDEX, qIdx);
+                }
                 startActivityForResult(intent, PLAYBACK_REQUEST);
             });
         }
